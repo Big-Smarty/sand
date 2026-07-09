@@ -2,4 +2,6 @@
 
 Implement instance/device/queue selection, one Resources collection, Flight(1), swapchain, graph adapter, resize/out-of-date handling, and fullscreen test rendering.
 
+Status: in progress. The pinned Vulkano crates compile, the audited shader loader and TaskGraph probe are present, and the winit window shell is now wired. Swapchain and frame graph integration remain.
+
 Exit gate: windowed/headless validation-clean presentation and graceful shutdown.
