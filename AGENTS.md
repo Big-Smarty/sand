@@ -35,6 +35,8 @@ Project agent roles live in `.codex/agents/`. Use GPT-5.6 Sol/high for architect
 
 If a requested model or reasoning level is unavailable, fall back by capability: Sol -> generic GPT-5.6 -> GPT-5.5 -> strongest available; Terra -> generic GPT-5.6 -> Sol -> GPT-5.5 -> current; Luna -> Terra -> generic GPT-5.6 -> current. Model availability is surface-specific; do not block work on a model name.
 
+The main agent should actively use subagents when work can be split into independent, well-bounded research, source-audit, implementation, testing, documentation, or review tasks. Delegate when it improves throughput or provides a useful independent correctness check; avoid delegation when coordination cost or shared-file contention would outweigh the benefit.
+
 When delegating, the main agent must name the project documents each subagent must read before acting. Every subagent must read the root state files relevant to its assignment plus the applicable detailed documents under `docs/`; for example, a synchronization assignment must include `docs/gpu/synchronization.md` and `docs/gpu/taskgraph.md`. The main agent remains responsible for reconciling subagent work with `ROADMAP.md`, `TODO.md`, and `STATUS.md`.
 
 ## Security
