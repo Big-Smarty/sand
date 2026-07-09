@@ -1,8 +1,18 @@
 [
   {
     "source_path": "../../assets/shaders/generated/sand_shaders.spv",
+    "entry_point": "apply_edits",
+    "wgsl_entry_point": "apply_edits"
+  },
+  {
+    "source_path": "../../assets/shaders/generated/sand_shaders.spv",
     "entry_point": "fullscreen_vertex",
     "wgsl_entry_point": "fullscreen_vertex"
+  },
+  {
+    "source_path": "../../assets/shaders/generated/sand_shaders.spv",
+    "entry_point": "matter_partition",
+    "wgsl_entry_point": "matter_partition"
   },
   {
     "source_path": "../../assets/shaders/generated/sand_shaders.spv",

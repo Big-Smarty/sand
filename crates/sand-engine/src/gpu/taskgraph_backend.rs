@@ -64,6 +64,8 @@ mod tests {
             .expect("shader module");
         assert!(module.entry_point("fullscreen_vertex").is_some());
         assert!(module.entry_point("presentation_test_fragment").is_some());
+        assert!(module.entry_point("apply_edits").is_some());
+        assert!(module.entry_point("matter_partition").is_some());
         let entry = module.entry_point("probe_increment").expect("entry point");
         let stage = PipelineShaderStageCreateInfo::new(&entry);
         let layout = PipelineLayout::from_stages(device, slice::from_ref(&stage)).expect("layout");

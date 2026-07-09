@@ -1,37 +1,6 @@
 //! Test-only scalar reference rules. This crate is never used by the runtime.
 
-use sand_shared::{Cell, MaterialId, counter_random};
-
-/// Applies the Phase 3 Empty/Wall/Sand rule to one row-major 2×2 block.
-///
-/// Indices are top-left, top-right, bottom-left, and bottom-right. Sand first
-/// falls vertically into Empty, then may move diagonally when directly blocked.
-/// Every move is a swap, so material counts are conserved.
-pub fn update_sand_block(mut cells: [Cell; 4], random: u32) -> [Cell; 4] {
-    let order = if random & 1 == 0 { [0, 1] } else { [1, 0] };
-
-    for column in order {
-        let below = column + 2;
-        if is_material(cells[column], MaterialId::Sand)
-            && is_material(cells[below], MaterialId::Empty)
-        {
-            cells.swap(column, below);
-        }
-    }
-
-    for column in order {
-        let below = column + 2;
-        let diagonal = (1 - column) + 2;
-        if is_material(cells[column], MaterialId::Sand)
-            && !is_material(cells[below], MaterialId::Empty)
-            && is_material(cells[diagonal], MaterialId::Empty)
-        {
-            cells.swap(column, diagonal);
-        }
-    }
-
-    cells
-}
+use sand_shared::{Cell, MaterialId, counter_random, update_sand_block};
 
 /// Dense scalar world used as the differential oracle for GPU tests.
 #[derive(Clone, Debug, PartialEq)]
@@ -125,10 +94,6 @@ impl World {
     fn index_unchecked(&self, x: u32, y: u32) -> usize {
         (y * self.width + x) as usize
     }
-}
-
-fn is_material(cell: Cell, material: MaterialId) -> bool {
-    cell.material_id == material as u32
 }
 
 #[cfg(test)]

@@ -164,6 +164,58 @@ pub const fn counter_random(index: u32, tick: u32, partition: u32, seed: u32) ->
     counter_hash(counter_hash(counter) ^ seed.wrapping_mul(0xc2b2_ae35))
 }
 
+/// Applies the Empty/Wall/Sand rule to one row-major 2×2 block.
+///
+/// Indices are top-left, top-right, bottom-left, and bottom-right. Sand first
+/// swaps vertically with Empty, then swaps diagonally with Empty when directly
+/// blocked. Only swaps occur, so every material count is conserved.
+pub fn update_sand_block(mut cells: [Cell; 4], random: u32) -> [Cell; 4] {
+    if random & 1 == 0 {
+        fall_vertical(&mut cells, 0);
+        fall_vertical(&mut cells, 1);
+        fall_diagonal(&mut cells, 0);
+        fall_diagonal(&mut cells, 1);
+    } else {
+        fall_vertical(&mut cells, 1);
+        fall_vertical(&mut cells, 0);
+        fall_diagonal(&mut cells, 1);
+        fall_diagonal(&mut cells, 0);
+    }
+
+    cells
+}
+
+fn fall_vertical(cells: &mut [Cell; 4], column: usize) {
+    let below = column + 2;
+    if has_material(cells[column], MaterialId::Sand)
+        && has_material(cells[below], MaterialId::Empty)
+    {
+        swap_cells(cells, column, below);
+    }
+}
+
+fn fall_diagonal(cells: &mut [Cell; 4], column: usize) {
+    let below = column + 2;
+    let diagonal = (1 - column) + 2;
+    if has_material(cells[column], MaterialId::Sand)
+        && !has_material(cells[below], MaterialId::Empty)
+        && has_material(cells[diagonal], MaterialId::Empty)
+    {
+        swap_cells(cells, column, diagonal);
+    }
+}
+
+fn has_material(cell: Cell, material: MaterialId) -> bool {
+    cell.material_id == material as u32
+}
+
+#[allow(clippy::manual_swap)] // Array::swap is not lowerable by the pinned rust-gpu alpha.
+fn swap_cells(cells: &mut [Cell; 4], left: usize, right: usize) {
+    let temporary = cells[left];
+    cells[left] = cells[right];
+    cells[right] = temporary;
+}
+
 /// Compile-time Cell ABI size.
 pub const CELL_BYTES: usize = core::mem::size_of::<Cell>();
 /// Compile-time AirCell ABI size.
@@ -197,5 +249,18 @@ mod tests {
     fn counter_random_is_partitioned() {
         assert_eq!(counter_random(7, 3, 1, 11), counter_random(7, 3, 1, 11));
         assert_ne!(counter_random(7, 3, 1, 11), counter_random(7, 3, 2, 11));
+    }
+
+    #[test]
+    fn sand_block_rule_conserves_a_fall() {
+        let block = [
+            Cell::with_material(MaterialId::Sand),
+            Cell::with_material(MaterialId::Wall),
+            Cell::with_material(MaterialId::Empty),
+            Cell::with_material(MaterialId::Wall),
+        ];
+        let updated = update_sand_block(block, 0);
+        assert_eq!(updated[0].material(), Some(MaterialId::Empty));
+        assert_eq!(updated[2].material(), Some(MaterialId::Sand));
     }
 }

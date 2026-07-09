@@ -4,6 +4,8 @@ Implement shared Cell ABI, edit uploads, four Margolus passes, Philox-style coun
 
 Status: in progress.
 
+Completed so far: shared material decoding and 32-bit counter randomness, the property-tested scalar four-partition oracle, and independently validated `apply_edits`/`matter_partition` rust-gpu entry points. Host edit coalescing, authoritative TaskGraph buffer ownership, ordered compute nodes, and GPU differential scenarios remain.
+
 Implementation order:
 
 1. Freeze safe material decoding, cell construction, and a portable counter-based 32-bit random stream shared by host and rust-gpu.

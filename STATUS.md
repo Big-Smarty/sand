@@ -21,6 +21,7 @@ Last updated: 2026-07-10
 - Documented GPU ABI types, materials, edits, telemetry, research index, and ten-phase architecture.
 - Winit 0.30 window shell with current egui/egui-winit dependencies.
 - Portable shared material decoding/counter randomness and a property-tested scalar Empty/Wall/Sand four-partition oracle.
+- Independently validated rust-gpu edit and 8×8-workgroup Margolus partition entry points sharing the oracle's pure 2×2 rule.
 
 ## In progress
 
