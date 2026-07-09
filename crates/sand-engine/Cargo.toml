@@ -1,0 +1,15 @@
+[package]
+name = "sand-engine"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+sand-shared = { path = "../sand-shared" }
+anyhow.workspace = true
+bytemuck.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+vulkano = { git = "https://github.com/vulkano-rs/vulkano", rev = "de25be62563a856f5139e27bcd4d7b721ee807a3", default-features = false }
+vulkano-taskgraph = { git = "https://github.com/vulkano-rs/vulkano", rev = "de25be62563a856f5139e27bcd4d7b721ee807a3" }

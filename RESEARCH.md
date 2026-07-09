@@ -1,0 +1,14 @@
+# Research index
+
+Research is dated, source-linked, and separated from normative architecture decisions. Claims are marked as documented guarantee, pinned-source observation, or empirical result.
+
+| Topic | Detailed notes | Status |
+|---|---|---|
+| Vulkano TaskGraph | [VULKANO_TASKGRAPH_GAMEPLAN.md](VULKANO_TASKGRAPH_GAMEPLAN.md), [source notes](docs/research/vulkano-source.md) | pinned revision reviewed 2026-07-09 |
+| Rust-GPU | [rust-gpu.md](docs/research/rust-gpu.md) | pinned alpha reviewed 2026-07-09 |
+| GPU CA | [gpu-ca.md](docs/research/gpu-ca.md) | algorithm selected |
+| Powder Toy behavior/licensing | [powder-toy.md](docs/research/powder-toy.md) | behavioral reference only |
+| UI and toolchain | [ui-toolchain.md](docs/research/ui-toolchain.md) | baseline selected |
+| Codex model routing | [models.md](docs/research/models.md) | reviewed 2026-07-09 |
+
+New dependency pins, shader ABI changes, and synchronization changes require a new dated entry here and a matching ADR or architecture update.

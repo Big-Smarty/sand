@@ -1,0 +1,13 @@
+[package]
+name = "sand-shaders"
+version.workspace = true
+edition = "2024"
+publish = false
+
+[lib]
+crate-type = ["lib"]
+
+[dependencies]
+spirv-std = "=0.10.0-alpha.1"
+sand-shared = { path = "../sand-shared" }
+glam = { version = "=0.33.2", default-features = false, features = ["libm", "integer-types", "float-types"] }

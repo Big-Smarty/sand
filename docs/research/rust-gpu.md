@@ -1,0 +1,7 @@
+# Rust-GPU research
+
+Primary pin: `0.10.0-alpha.1`, `cargo-gpu`, `nightly-2026-04-11`, with exact `spirv-std`/backend versions. The shader build is isolated from the stable host build. Generated modules are independently validated and reflected. Shared ABI types use `repr(C)`, POD scalars/arrays, explicit padding, and compile-time layout assertions.
+
+Rust-GPU is early-stage. The shader crate avoids allocation, OS APIs, recursion, trait objects, and unsupported dependencies. GLSL fallback is an explicit per-entry-point exception, never an automatic silent substitution.
+
+Sources: [Rust-GPU](https://github.com/Rust-GPU/rust-gpu/tree/v0.10.0-alpha.1), [SpirvBuilder API](https://rust-gpu.github.io/rust-gpu/api/spirv_builder/), [writing shaders](https://rust-gpu.github.io/rust-gpu/book/writing-shader-crates.html).

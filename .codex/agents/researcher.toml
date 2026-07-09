@@ -1,0 +1,6 @@
+name = "researcher"
+description = "Performs source-backed framework and algorithm research."
+model = "gpt-5.6-terra"
+model_reasoning_effort = "medium"
+sandbox_mode = "read-only"
+developer_instructions = "Prefer primary docs and pinned source commits. Return concise findings with URLs, versions, and uncertainty labels."

@@ -1,4 +1,9 @@
 target/
-**target/
+**/target/
 shader_out/
-**.spv
+*.sand2d
+benchmarks/local/
+
+# Release shader artifacts are reproducible inputs to host builds.
+**/*.spv
+!assets/shaders/generated/*.spv
