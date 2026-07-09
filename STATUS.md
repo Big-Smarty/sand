@@ -15,12 +15,12 @@ Last updated: 2026-07-10
 - Exact Vulkano/Vulkano TaskGraph revision `de25be62563a856f5139e27bcd4d7b721ee807a3`.
 - Committed and independently validated rust-gpu SPIR-V with a reproducibility manifest.
 - A real Vulkan TaskGraph compute dispatch/readback test with synchronization validation.
+- Reusable headless/display Vulkan context owning the device's sole TaskGraph `Resources` collection and a nonzero-configured flight.
 - Documented GPU ABI types, materials, edits, telemetry, research index, and ten-phase architecture.
 - Winit 0.30 window shell with current egui/egui-winit dependencies.
 
 ## In progress
 
-- Reusable Vulkan device/queue/resources/flight ownership in `sand-engine`.
 - Swapchain creation, recreation, TaskGraph presentation, and graceful window lifecycle.
 
 ## Not started

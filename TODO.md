@@ -8,7 +8,7 @@ Last reviewed: 2026-07-10
 
 - [x] Create a winit 0.30 application lifecycle and graceful close path.
 - [x] Prove a rust-gpu compute dispatch and readback through Vulkano TaskGraph.
-- [ ] Centralize instance, device, queue, the sole `Resources` collection, and `Flight(1)` in a reusable engine context.
+- [x] Centralize instance, device, queue, the sole `Resources` collection, and `Flight(1)` in a reusable engine context.
 - [ ] Create a window surface and choose a graphics/compute/presentation queue.
 - [ ] Create the physical and virtual swapchains and a TaskGraph framebuffer.
 - [ ] Compile a fullscreen rust-gpu vertex/fragment shader pipeline.

@@ -18,6 +18,7 @@ tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 thiserror = "2.0"
 serde = { version = "1.0", features = ["derive"] }
 proptest = "1.11"
+raw-window-handle = "0.6"
 
 [profile.dev]
 debug = 2

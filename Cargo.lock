@@ -1861,6 +1861,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "bytemuck",
+ "raw-window-handle",
  "sand-shared",
  "thiserror 2.0.18",
  "tracing",
@@ -2435,6 +2436,7 @@ dependencies = [
  "half",
  "libloading",
  "parking_lot",
+ "raw-window-handle",
  "raw-window-metal",
  "slabbin",
  "smallvec",

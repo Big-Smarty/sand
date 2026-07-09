@@ -11,16 +11,10 @@ pub const VULKANO_REVISION: &str = "de25be62563a856f5139e27bcd4d7b721ee807a3";
 mod tests {
     use std::{slice, sync::Arc};
     use vulkano::{
-        VulkanLibrary,
         buffer::{BufferCreateInfo, BufferUsage},
         descriptor_set::{
             DescriptorBufferInfo, DescriptorSet, WriteDescriptorSet,
             allocator::StandardDescriptorSetAllocator,
-        },
-        device::{Device, DeviceCreateInfo, DeviceFeatures, QueueCreateInfo, QueueFlags},
-        instance::{
-            Instance, InstanceCreateFlags, InstanceCreateInfo, InstanceExtensions,
-            debug::ValidationFeatureEnable,
         },
         memory::allocator::{AllocationCreateInfo, DeviceLayout, MemoryTypeFilter},
         pipeline::{
@@ -29,9 +23,7 @@ mod tests {
         },
         shader::{ShaderModule, ShaderModuleCreateInfo, spirv::bytes_to_words},
     };
-    use vulkano_taskgraph::resource::{
-        AccessTypes, HostAccessType, Resources, ResourcesCreateInfo,
-    };
+    use vulkano_taskgraph::resource::{AccessTypes, HostAccessType};
 
     #[test]
     fn rust_gpu_module_dispatches_through_taskgraph() {
@@ -39,53 +31,15 @@ mod tests {
             eprintln!("skipping Vulkan integration test; set SAND_GPU_TESTS=1 to run it");
             return;
         }
-        // SAFETY: the process loads the system Vulkan loader and does not unload it while any
-        // instance-derived object exists.
-        let library = unsafe { VulkanLibrary::new() }.expect("Vulkan loader");
-        let instance_extensions = InstanceExtensions {
-            ext_validation_features: true,
-            ..InstanceExtensions::empty()
-        };
-        let instance = Instance::new(
-            &library,
-            &InstanceCreateInfo {
-                flags: InstanceCreateFlags::ENUMERATE_PORTABILITY,
-                enabled_layers: &["VK_LAYER_KHRONOS_validation"],
-                enabled_extensions: &instance_extensions,
-                enabled_validation_features: &[ValidationFeatureEnable::SynchronizationValidation],
-                ..Default::default()
-            },
-        )
-        .expect("instance");
-        let (physical, family) = instance
-            .enumerate_physical_devices()
-            .expect("enumerate")
-            .find_map(|p| {
-                p.queue_family_properties()
-                    .iter()
-                    .position(|q| q.queue_flags.intersects(QueueFlags::COMPUTE))
-                    .map(|i| (p, i as u32))
-            })
-            .expect("compute device");
-        let (device, mut queues) = Device::new(
-            &physical,
-            &DeviceCreateInfo {
-                enabled_features: &DeviceFeatures {
-                    vulkan_memory_model: true,
-                    ..DeviceFeatures::empty()
-                },
-                queue_create_infos: &[QueueCreateInfo {
-                    queue_family_index: family,
-                    ..Default::default()
-                }],
-                ..Default::default()
-            },
-        )
-        .expect("device");
-        let queue = queues.next().expect("queue");
-        let resources =
-            Resources::new(&device, &ResourcesCreateInfo::default()).expect("resources");
-        let flight = resources.create_flight(1).expect("flight");
+        let context = super::super::GpuContext::headless(super::super::GpuContextConfig {
+            validation: true,
+            ..Default::default()
+        })
+        .expect("GPU context");
+        let device = context.device();
+        let queue = context.queue();
+        let resources = context.resources();
+        let flight = context.flight();
         let buffer = resources
             .create_buffer(
                 &BufferCreateInfo {
@@ -106,19 +60,19 @@ mod tests {
         ))
         .expect("SPIR-V words");
         // SAFETY: xtask validates these pinned, committed bytes with spirv-val before they are accepted.
-        let module = unsafe { ShaderModule::new(&device, &ShaderModuleCreateInfo::new(&words)) }
+        let module = unsafe { ShaderModule::new(device, &ShaderModuleCreateInfo::new(&words)) }
             .expect("shader module");
         let entry = module.entry_point("probe_increment").expect("entry point");
         let stage = PipelineShaderStageCreateInfo::new(&entry);
-        let layout = PipelineLayout::from_stages(&device, slice::from_ref(&stage)).expect("layout");
+        let layout = PipelineLayout::from_stages(device, slice::from_ref(&stage)).expect("layout");
         let pipeline = ComputePipeline::new(
-            &device,
+            device,
             None,
             &ComputePipelineCreateInfo::new(stage, &layout),
         )
         .expect("pipeline");
         let allocator = Arc::new(StandardDescriptorSetAllocator::new(
-            &device,
+            device,
             &Default::default(),
         ));
         let physical_buffer = resources.buffer(buffer).buffer().clone();
@@ -141,8 +95,8 @@ mod tests {
         // thread accesses it during execution.
         unsafe {
             vulkano_taskgraph::execute(
-                &queue,
-                &resources,
+                queue,
+                resources,
                 flight,
                 |cbf, tcx| {
                     for (i, value) in tcx.write_buffer::<[u32]>(buffer, ..).iter_mut().enumerate() {
@@ -186,8 +140,8 @@ mod tests {
         // complete host read is declared before the mapped slice is accessed.
         unsafe {
             vulkano_taskgraph::execute(
-                &queue,
-                &resources,
+                queue,
+                resources,
                 flight,
                 |_cbf, tcx| {
                     output = tcx.read_buffer::<[u32]>(buffer, ..).to_vec();

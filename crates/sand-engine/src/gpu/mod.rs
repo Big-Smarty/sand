@@ -1,6 +1,9 @@
 //! Audited GPU integration boundaries.
 
+pub mod context;
 pub mod taskgraph_backend;
+
+pub use context::{GpuContext, GpuContextConfig, GpuInitError};
 
 use std::sync::Arc;
 use vulkano::{
