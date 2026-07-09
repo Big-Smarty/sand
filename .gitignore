@@ -1,2 +1,4 @@
 target/
-shader/target/
+**target/
+shader_out/
+**.spv
