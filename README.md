@@ -4,7 +4,7 @@ GPU-first 2D falling-sand sandbox inspired by Powder Toy. The authoritative cell
 
 ## Current status
 
-Greenfield project. See [ROADMAP.md](ROADMAP.md), [RESEARCH.md](RESEARCH.md), and [VULKANO_TASKGRAPH_GAMEPLAN.md](VULKANO_TASKGRAPH_GAMEPLAN.md).
+Pre-alpha with roadmap Phases 1 and 2 complete: the project has a validated rust-gpu compute probe and a validation-clean Vulkano TaskGraph fullscreen presentation lifecycle. The cellular simulation begins in Phase 3. See [STATUS.md](STATUS.md), [TODO.md](TODO.md), [ROADMAP.md](ROADMAP.md), [RESEARCH.md](RESEARCH.md), and [VULKANO_TASKGRAPH_GAMEPLAN.md](VULKANO_TASKGRAPH_GAMEPLAN.md).
 
 ## Build prerequisites
 
@@ -13,4 +13,4 @@ Greenfield project. See [ROADMAP.md](ROADMAP.md), [RESEARCH.md](RESEARCH.md), an
 - `cargo-gpu 0.10.0-alpha.1` with its pinned nightly.
 - Vulkan validation layers and SPIR-V Tools.
 
-Use `just check` for the complete host, shader, documentation, and GPU verification suite.
+Use `just shaders` to rebuild and independently validate SPIR-V. Use `just check` for formatting, lint, host tests, and documentation tests. Run `SAND_GPU_TESTS=1 cargo test -p sand-engine --lib` for the real Vulkan compute test and `RUST_LOG=info cargo run -p sand-app` for windowed presentation validation.

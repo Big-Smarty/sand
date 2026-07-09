@@ -4,7 +4,7 @@ Research is dated, source-linked, and separated from normative architecture deci
 
 | Topic | Detailed notes | Status |
 |---|---|---|
-| Vulkano TaskGraph | [VULKANO_TASKGRAPH_GAMEPLAN.md](VULKANO_TASKGRAPH_GAMEPLAN.md), [source notes](docs/research/vulkano-source.md) | pinned revision reviewed 2026-07-09 |
+| Vulkano TaskGraph | [VULKANO_TASKGRAPH_GAMEPLAN.md](VULKANO_TASKGRAPH_GAMEPLAN.md), [detailed TaskGraph notes](docs/research/vulkano-taskgraph.md), [source summary](docs/research/vulkano-source.md) | pinned revision reviewed 2026-07-10 |
 | Rust-GPU | [rust-gpu.md](docs/research/rust-gpu.md) | pinned alpha reviewed 2026-07-09 |
 | GPU CA | [gpu-ca.md](docs/research/gpu-ca.md) | algorithm selected |
 | Powder Toy behavior/licensing | [powder-toy.md](docs/research/powder-toy.md) | behavioral reference only |

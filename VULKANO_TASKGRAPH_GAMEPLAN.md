@@ -16,7 +16,7 @@ The initial graph is linear: edit upload/apply, four Margolus matter passes, lif
 
 TaskGraph does not infer missing happens-before paths from hazards. Graphs must be weakly connected and acyclic. Automatic barriers occur between nodes, while multiple dispatches recorded inside one task need explicit barriers. Resource tracking is whole-resource granularity. Use one queue to avoid ownership-transfer and redundant-semaphore paths.
 
-Handle zero extents, resize, suboptimal/out-of-date swapchains, device loss, and shutdown explicitly. Treat TaskGraph and raw SPIR-V loading as unsafe integration boundaries and run Vulkan synchronization validation in every GPU integration test.
+Handle zero extents, resize, out-of-date swapchains, device loss, and shutdown explicitly. At the pinned revision, TaskGraph discards the acquire suboptimal flag and treats present `SUBOPTIMAL_KHR` as success; proactively recreate on winit resize/scale changes and re-audit that workaround when upgrading. Treat TaskGraph and raw SPIR-V loading as unsafe integration boundaries and run Vulkan synchronization validation in every GPU integration test.
 
 ## Shader and descriptor policy
 

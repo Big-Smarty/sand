@@ -1,6 +1,16 @@
 [
   {
     "source_path": "../../assets/shaders/generated/sand_shaders.spv",
+    "entry_point": "fullscreen_vertex",
+    "wgsl_entry_point": "fullscreen_vertex"
+  },
+  {
+    "source_path": "../../assets/shaders/generated/sand_shaders.spv",
+    "entry_point": "presentation_test_fragment",
+    "wgsl_entry_point": "presentation_test_fragment"
+  },
+  {
+    "source_path": "../../assets/shaders/generated/sand_shaders.spv",
     "entry_point": "probe_increment",
     "wgsl_entry_point": "probe_increment"
   }

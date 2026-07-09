@@ -62,6 +62,8 @@ mod tests {
         // SAFETY: xtask validates these pinned, committed bytes with spirv-val before they are accepted.
         let module = unsafe { ShaderModule::new(device, &ShaderModuleCreateInfo::new(&words)) }
             .expect("shader module");
+        assert!(module.entry_point("fullscreen_vertex").is_some());
+        assert!(module.entry_point("presentation_test_fragment").is_some());
         let entry = module.entry_point("probe_increment").expect("entry point");
         let stage = PipelineShaderStageCreateInfo::new(&entry);
         let layout = PipelineLayout::from_stages(device, slice::from_ref(&stage)).expect("layout");
