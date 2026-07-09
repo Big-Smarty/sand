@@ -18,3 +18,4 @@ jobs:
       - run: cargo test --workspace
       - run: cargo test --doc --workspace
       - run: cargo doc --workspace --no-deps
+      - run: SAND_GPU_TESTS=1 cargo test -p sand-engine --lib -- --nocapture

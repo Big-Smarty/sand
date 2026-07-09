@@ -4,6 +4,7 @@
 //! been compiled from source. No unsafe call may escape this module.
 
 /// Exact Vulkano source revision whose invariants this module implements.
+#[allow(dead_code)]
 pub const VULKANO_REVISION: &str = "de25be62563a856f5139e27bcd4d7b721ee807a3";
 
 #[cfg(test)]
@@ -34,6 +35,10 @@ mod tests {
 
     #[test]
     fn rust_gpu_module_dispatches_through_taskgraph() {
+        if std::env::var_os("SAND_GPU_TESTS").is_none() {
+            eprintln!("skipping Vulkan integration test; set SAND_GPU_TESTS=1 to run it");
+            return;
+        }
         // SAFETY: the process loads the system Vulkan loader and does not unload it while any
         // instance-derived object exists.
         let library = unsafe { VulkanLibrary::new() }.expect("Vulkan loader");
@@ -144,6 +149,14 @@ mod tests {
                         *value = i as u32;
                     }
                     cbf.bind_pipeline_compute(&pipeline);
+                    cbf.push_constants(
+                        pipeline.layout(),
+                        0,
+                        &sand_shared::SimPushConstants {
+                            tick: 1,
+                            ..Default::default()
+                        },
+                    );
                     // SAFETY: set 0 contains exactly the physical buffer declared in this task's
                     // access set, its reflected layout is the pipeline layout, and it has no
                     // dynamic offsets.

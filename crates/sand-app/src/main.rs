@@ -2,5 +2,8 @@
 
 fn main() {
     tracing_subscriber::fmt::init();
-    tracing::info!("sand application scaffold; Phase 2 will add the Vulkan window");
+    tracing::info!(
+        vulkan = sand_engine::gpu::vulkan_available(),
+        "sand GPU foundation initialized"
+    );
 }

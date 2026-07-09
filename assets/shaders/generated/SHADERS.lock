@@ -2,5 +2,5 @@ backend = "rust-gpu"
 rust-gpu = "0.10.0-alpha.1"
 target = "spirv-unknown-vulkan1.2"
 source = "crates/sand-shaders"
-sand_shaders.spv.sha256 = "2333eb444a2547ffd6feb82b4c9f91613827391a38dca0e0566902f5429fbf01"
-entry_points = ["probe"]
+sand_shaders.spv.sha256 = "9a5a01d8dc7a0886a2f83721b2ecd740854de7e4f1c9fff3888855ca6446af02"
+entry_points = ["probe_increment"]
