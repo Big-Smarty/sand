@@ -4,6 +4,9 @@
 
 - Treat the ten phases in `ROADMAP.md` as the source of truth. A full-roadmap task is not complete until every phase gate, test, documentation update, and release check is green.
 - For scoped work, complete only the assigned phases and record the wider project as incomplete.
+- Mark phase completion directly in `ROADMAP.md` with checkboxes. A phase may be checked only after its detailed exit gate has passed and the evidence is recorded in that phase document.
+- Maintain `STATUS.md` as the current project-wide status report. Update it whenever a phase changes state or a meaningful capability, blocker, verification result, dependency pin, or performance result changes.
+- Before ending any implementation task, reconcile `ROADMAP.md`, `STATUS.md`, and the detailed phase documents so they describe the same state.
 
 ## Documentation and research
 
