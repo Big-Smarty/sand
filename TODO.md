@@ -20,7 +20,13 @@ Last reviewed: 2026-07-10
 ## Later phases
 
 - [x] Begin Phase 3 only after the Phase 2 exit gate is recorded and `ROADMAP.md` is checked.
-- [ ] Implement the Phase 3 authoritative GPU grid only after reviewing its detailed architecture and acceptance tests.
+- [x] Review and document the Phase 3 authoritative-grid architecture and acceptance tests before allocation.
+- [x] Verify the shared material/cell/random ABI and scalar four-partition oracle.
+- [ ] Coalesce and upload deterministic non-overlapping edit batches.
+- [ ] Allocate the authoritative device-local `Cell` grid through TaskGraph `Resources`.
+- [ ] Compile rust-gpu edit and Empty/Wall/Sand Margolus kernels.
+- [ ] Build four ordered compute nodes with complete access declarations.
+- [ ] Differentially test hourglass, competing-grain, boundary, odd-dimension, and conservation scenarios on GPU.
 - [ ] Convert newly discovered later-phase work into the corresponding detailed phase document before implementation.
 
 ## Maintenance

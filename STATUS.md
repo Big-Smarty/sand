@@ -20,14 +20,15 @@ Last updated: 2026-07-10
 - Deferred resize and scale-factor recreation, requested/reported zero-extent skipping, retired-swapchain recovery, and device-idle shutdown.
 - Documented GPU ABI types, materials, edits, telemetry, research index, and ten-phase architecture.
 - Winit 0.30 window shell with current egui/egui-winit dependencies.
+- Portable shared material decoding/counter randomness and a property-tested scalar Empty/Wall/Sand four-partition oracle.
 
 ## In progress
 
-- Phase 3 detailed design review before allocating the authoritative GPU grid.
+- Phase 3 rust-gpu matter kernels and authoritative TaskGraph grid allocation.
 
 ## Not started
 
-- Authoritative GPU cell grid and Margolus matter update.
+- Authoritative GPU cell grid and Margolus matter update (scalar oracle complete; GPU path not yet implemented).
 - Material simulation rendering, interactive UI renderer, saves, heat, air, activity scheduling, performance tuning, and release packaging.
 
 ## Latest verification

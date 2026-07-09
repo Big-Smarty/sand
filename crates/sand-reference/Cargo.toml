@@ -7,4 +7,6 @@ rust-version.workspace = true
 
 [dependencies]
 sand-shared = { path = "../sand-shared" }
+
+[dev-dependencies]
 proptest.workspace = true
