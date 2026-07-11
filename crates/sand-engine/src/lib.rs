@@ -3,6 +3,7 @@
 //! GPU simulation orchestration. Vulkan integration is added phase by phase.
 
 pub mod gpu;
+pub mod persistence;
 
 /// Configuration for a bounded simulation world.
 #[derive(Clone, Copy, Debug)]
