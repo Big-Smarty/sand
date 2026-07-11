@@ -69,8 +69,8 @@ Last reviewed: 2026-07-11
 
 ## Phase 8 — Activity scheduling and optimization
 
-- [ ] Begin Phase 8 implementation only after the Phase 7 exit gate is recorded and `ROADMAP.md` is checked.
-- [ ] Freeze dense-equivalence semantics, activity-tile/halo ownership, compaction ABI, indirect-dispatch flow, telemetry, and benchmark fixtures before allocation.
+- [x] Begin Phase 8 implementation only after the Phase 7 exit gate is recorded and `ROADMAP.md` is checked.
+- [x] Freeze dense-equivalence semantics, activity-tile/halo ownership, compaction ABI, indirect-dispatch flow, telemetry, and benchmark fixtures before allocation.
 - [ ] Establish reproducible dense Phase 7 Radeon 760M baselines and profile each TaskGraph stage.
 - [ ] Add conservative fine-tile activity and halo wakeup without suppressing live air, heat, fan, Wall-edit, proposal/source, diagnostic, or restore-poison work.
 - [ ] Add bounded GPU compaction and indirect Cell dispatch while retaining globally correct pressure/velocity/transport passes.

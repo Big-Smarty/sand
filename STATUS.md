@@ -49,7 +49,7 @@ Last updated: 2026-07-11
 
 ## In progress
 
-- Phase 8 dense-equivalence, activity-tile, compaction, indirect-dispatch, and benchmark design is next; no sparse scheduling state has been added yet.
+- Phase 8 dense-equivalence semantics, exact current-tick activity probe, 16×16 tile/halo ownership, bounded compaction/indirect ABI, timestamp telemetry, and `phase8_release_v1` benchmark contract are frozen after independent review; baseline capture and implementation are next, and no sparse scheduling state has been added yet.
 
 ## Latest verification
 
