@@ -7,3 +7,9 @@ rust-version.workspace = true
 
 [dependencies]
 anyhow.workspace = true
+sand-engine = { path = "../crates/sand-engine" }
+sand-shared = { path = "../crates/sand-shared" }
+serde.workspace = true
+serde_json = "1.0"
+sha2 = "0.10"
+vulkano = { git = "https://github.com/vulkano-rs/vulkano", rev = "de25be62563a856f5139e27bcd4d7b721ee807a3", default-features = false }

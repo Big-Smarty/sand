@@ -13,3 +13,15 @@ docs:
 
 run:
     cargo run -p sand-app
+
+phase8-dense:
+    cargo run --release -p xtask -- phase8-benchmark --schedule dense --output target/benchmarks/phase8-dense.json
+
+phase8-activity:
+    cargo run --release -p xtask -- phase8-benchmark --schedule activity --output target/benchmarks/phase8-activity.json
+
+phase8-validation:
+    cargo run --release -p xtask -- phase8-benchmark --validation-smoke --output target/benchmarks/phase8-validation.json
+
+phase8-compare:
+    cargo run --release -p xtask -- phase8-compare --dense target/benchmarks/phase8-dense.json --activity target/benchmarks/phase8-activity.json --output target/benchmarks/phase8-comparison.json
