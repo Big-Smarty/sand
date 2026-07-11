@@ -181,6 +181,12 @@ pub const THERMAL_COLD_TEMPERATURE: f32 = -20.0;
 
 /// Number of fine simulation cells represented by one coarse air-field axis.
 pub const AIR_SCALE: u32 = 4;
+/// Fine-grid activity tile extent in Cells per axis.
+pub const ACTIVITY_TILE_SIZE: u32 = 16;
+/// Number of matter/heat workgroup lanes per activity-tile axis.
+pub const ACTIVITY_TILE_LANES: u32 = ACTIVITY_TILE_SIZE / 2;
+/// Sentinel returned by invalid activity-coordinate mappings.
+pub const ACTIVITY_INVALID_COORDINATE: u32 = u32::MAX;
 /// Minimum finite pressure accepted by the air solver.
 pub const AIR_PRESSURE_MIN: f32 = -32.0;
 /// Maximum finite pressure accepted by the air solver.
@@ -469,6 +475,89 @@ pub struct AirDimensions {
     pub count: u32,
 }
 
+/// Checked row-major dimensions of the fine-grid activity tiles.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Pod, Zeroable)]
+pub struct ActivityDimensions {
+    /// Number of activity tiles along the horizontal axis.
+    pub width: u32,
+    /// Number of activity tiles along the vertical axis.
+    pub height: u32,
+    /// Checked row-major tile count.
+    pub count: u32,
+}
+
+/// Exact current-tick activity flag written by the classifier.
+///
+/// This is intentionally distinct from [`ActivityMask`] so rust-gpu never
+/// exposes read-only and writable runtime arrays of the same aggregate type in
+/// the halo entry point.
+#[repr(transparent)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Pod, Zeroable)]
+pub struct ActivitySeed {
+    /// Zero for sleeping and one for a changing tile.
+    pub value: u32,
+}
+
+impl ActivitySeed {
+    /// Canonical sleeping value.
+    pub const INACTIVE: Self = Self { value: 0 };
+    /// Canonical changing value.
+    pub const ACTIVE: Self = Self { value: 1 };
+
+    /// Reports whether this flag requests work.
+    pub const fn is_active(self) -> bool {
+        self.value != 0
+    }
+}
+
+/// One-tile-halo activity flag consumed by compaction.
+#[repr(transparent)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Pod, Zeroable)]
+pub struct ActivityMask {
+    /// Bitwise OR of the in-bounds 3x3 seed neighborhood.
+    pub value: u32,
+}
+
+impl ActivityMask {
+    /// Canonical sleeping value.
+    pub const INACTIVE: Self = Self { value: 0 };
+
+    /// Reports whether this flag requests work.
+    pub const fn is_active(self) -> bool {
+        self.value != 0
+    }
+}
+
+/// One row-major tile index in the bounded compact dispatch list.
+#[repr(transparent)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Pod, Zeroable)]
+pub struct CompactTile {
+    /// Row-major index into [`ActivityDimensions`].
+    pub tile_index: u32,
+}
+
+/// Vulkan-compatible indirect compute-dispatch command.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Pod, Zeroable)]
+pub struct IndirectDispatch {
+    /// Workgroup count along x; compaction atomically increments this field.
+    pub group_count_x: u32,
+    /// Workgroup count along y, always one for fine-tile passes.
+    pub group_count_y: u32,
+    /// Workgroup count along z, always one for fine-tile passes.
+    pub group_count_z: u32,
+}
+
+impl IndirectDispatch {
+    /// Exact command written before every activity compaction pass.
+    pub const RESET: Self = Self {
+        group_count_x: 0,
+        group_count_y: 1,
+        group_count_z: 1,
+    };
+}
+
 /// Returns the coarse extent needed to cover one fine-grid axis.
 #[allow(clippy::manual_is_multiple_of)] // The pinned rust-gpu alpha lowers `%`, not this method.
 pub const fn air_extent(grid_extent: u32) -> u32 {
@@ -493,6 +582,361 @@ pub const fn checked_air_dimensions(grid_width: u32, grid_height: u32) -> Option
         }),
         None => None,
     }
+}
+
+/// Returns the activity-tile extent needed to cover one fine-grid axis.
+#[allow(clippy::manual_is_multiple_of)] // The pinned rust-gpu alpha lowers `%`, not this method.
+pub const fn activity_extent(grid_extent: u32) -> u32 {
+    grid_extent / ACTIVITY_TILE_SIZE
+        + if grid_extent % ACTIVITY_TILE_SIZE == 0 {
+            0
+        } else {
+            1
+        }
+}
+
+/// Derives nonzero activity dimensions and checks their row-major count.
+///
+/// Empty fine grids and dimensions whose tile product exceeds `u32` return
+/// `None`. Allocation byte sizes and device dispatch limits remain additional
+/// engine-side checks because they depend on the selected Vulkan device.
+pub const fn checked_activity_dimensions(
+    grid_width: u32,
+    grid_height: u32,
+) -> Option<ActivityDimensions> {
+    if grid_width == 0 || grid_height == 0 {
+        return None;
+    }
+    let width = activity_extent(grid_width);
+    let height = activity_extent(grid_height);
+    match width.checked_mul(height) {
+        Some(count) => Some(ActivityDimensions {
+            width,
+            height,
+            count,
+        }),
+        None => None,
+    }
+}
+
+/// Maps one local 8x8 lane and matter partition to its canonical 2x2 origin.
+///
+/// `lane_x` and `lane_y` must be below [`ACTIVITY_TILE_LANES`], and
+/// `partition` must be in `0..4`. Invalid inputs return two
+/// [`ACTIVITY_INVALID_COORDINATE`] values. Valid mappings use global parity;
+/// odd partitions may therefore own primitives that cross a tile boundary.
+pub const fn activity_matter_origin(
+    tile_x: u32,
+    tile_y: u32,
+    lane_x: u32,
+    lane_y: u32,
+    partition: u32,
+) -> [u32; 2] {
+    if lane_x >= ACTIVITY_TILE_LANES
+        || lane_y >= ACTIVITY_TILE_LANES
+        || partition >= 4
+        || tile_x > u32::MAX / ACTIVITY_TILE_SIZE
+        || tile_y > u32::MAX / ACTIVITY_TILE_SIZE
+    {
+        return [ACTIVITY_INVALID_COORDINATE; 2];
+    }
+    let base_x = tile_x * ACTIVITY_TILE_SIZE;
+    let base_y = tile_y * ACTIVITY_TILE_SIZE;
+    let offset_x = lane_x * 2 + (partition & 1);
+    let offset_y = lane_y * 2 + ((partition >> 1) & 1);
+    if base_x > u32::MAX - offset_x || base_y > u32::MAX - offset_y {
+        [ACTIVITY_INVALID_COORDINATE; 2]
+    } else {
+        [base_x + offset_x, base_y + offset_y]
+    }
+}
+
+/// Maps one local lane, heat color, and half to a canonical cardinal pair.
+///
+/// Partitions zero/one are horizontal even/odd colors and two/three are
+/// vertical even/odd colors. `half` selects the first or second eight-row or
+/// eight-column half of the tile. Invalid inputs, including an endpoint that
+/// overflows `u32`, return four [`ACTIVITY_INVALID_COORDINATE`] values.
+pub const fn activity_heat_pair(
+    tile_x: u32,
+    tile_y: u32,
+    lane_x: u32,
+    lane_y: u32,
+    partition: u32,
+    half: u32,
+) -> [u32; 4] {
+    if lane_x >= ACTIVITY_TILE_LANES
+        || lane_y >= ACTIVITY_TILE_LANES
+        || partition >= 4
+        || half >= 2
+        || tile_x > u32::MAX / ACTIVITY_TILE_SIZE
+        || tile_y > u32::MAX / ACTIVITY_TILE_SIZE
+    {
+        return [ACTIVITY_INVALID_COORDINATE; 4];
+    }
+    let base_x = tile_x * ACTIVITY_TILE_SIZE;
+    let base_y = tile_y * ACTIVITY_TILE_SIZE;
+    let parity = partition & 1;
+    let (offset_x, offset_y, delta_x, delta_y) = if partition < 2 {
+        (lane_x * 2 + parity, lane_y + 8 * half, 1, 0)
+    } else {
+        (lane_x + 8 * half, lane_y * 2 + parity, 0, 1)
+    };
+    if base_x > u32::MAX - offset_x || base_y > u32::MAX - offset_y {
+        return [ACTIVITY_INVALID_COORDINATE; 4];
+    }
+    let first_x = base_x + offset_x;
+    let first_y = base_y + offset_y;
+    if first_x > u32::MAX - delta_x || first_y > u32::MAX - delta_y {
+        [ACTIVITY_INVALID_COORDINATE; 4]
+    } else {
+        [first_x, first_y, first_x + delta_x, first_y + delta_y]
+    }
+}
+
+/// Reports whether one dense matter primitive changes any complete Cell bit.
+///
+/// `top_left_index` is the canonical global row-major 2x2 origin and is used
+/// directly by the scheduling-independent counter-random stream.
+pub fn activity_matter_block_changes(
+    cells: [Cell; 4],
+    air: AirCell,
+    top_left_index: u32,
+    tick: u32,
+    partition: u32,
+    seed: u32,
+) -> bool {
+    let random = counter_random(top_left_index, tick, partition, seed);
+    let updated = update_matter_block_with_air(cells, random, air);
+    !cell_bits_equal(cells[0], updated[0])
+        || !cell_bits_equal(cells[1], updated[1])
+        || !cell_bits_equal(cells[2], updated[2])
+        || !cell_bits_equal(cells[3], updated[3])
+}
+
+/// Reports whether one dense thermal pair changes any complete Cell bit.
+///
+/// This deliberately compares temperatures through `f32::to_bits`, so a
+/// signed-zero change and every repair marker are visible to the scheduler.
+pub fn activity_thermal_pair_changes(first: Cell, second: Cell) -> bool {
+    let updated = update_thermal_pair(first, second);
+    !cell_bits_equal(first, updated.first) || !cell_bits_equal(second, updated.second)
+}
+
+/// Classifies one 16x16 tile against the exact current tick-start snapshot.
+///
+/// All four matter partitions sample their canonical global origin, random
+/// counters, and coarse A cell at `((origin_x + 1) / 4, (origin_y + 1) / 4)`.
+/// All four heat colors and both halves use their canonical global pairs.
+/// Out-of-bounds or unavailable buffer elements are skipped exactly like the
+/// dense shaders. Every primitive is probed against the unchanged input slice;
+/// a first-difference argument then makes an inactive result exact.
+#[allow(clippy::too_many_arguments)]
+pub fn activity_tile_seed(
+    cells: &[Cell],
+    air: &[AirCell],
+    grid_width: u32,
+    grid_height: u32,
+    tile_x: u32,
+    tile_y: u32,
+    tick: u32,
+    seed: u32,
+) -> ActivitySeed {
+    let tile_width = activity_extent(grid_width);
+    let tile_height = activity_extent(grid_height);
+    if grid_width == 0 || grid_height == 0 || tile_x >= tile_width || tile_y >= tile_height {
+        return ActivitySeed::INACTIVE;
+    }
+
+    let mut partition = 0_u32;
+    while partition < 4 {
+        let mut lane_y = 0_u32;
+        while lane_y < ACTIVITY_TILE_LANES {
+            let mut lane_x = 0_u32;
+            while lane_x < ACTIVITY_TILE_LANES {
+                let origin = activity_matter_origin(tile_x, tile_y, lane_x, lane_y, partition);
+                let indices = activity_matter_indices(
+                    origin[0],
+                    origin[1],
+                    grid_width,
+                    grid_height,
+                    cells.len(),
+                );
+                if indices[0] != ACTIVITY_INVALID_COORDINATE {
+                    let block = [
+                        cells[indices[0] as usize],
+                        cells[indices[1] as usize],
+                        cells[indices[2] as usize],
+                        cells[indices[3] as usize],
+                    ];
+                    let air_width = air_extent(grid_width);
+                    let air_x = (origin[0] + 1) / AIR_SCALE;
+                    let air_y = (origin[1] + 1) / AIR_SCALE;
+                    let air_index = activity_buffer_index(
+                        air_x,
+                        air_y,
+                        air_width,
+                        air_extent(grid_height),
+                        air.len(),
+                    );
+                    let local_air = if air_index == ACTIVITY_INVALID_COORDINATE {
+                        AirCell::default()
+                    } else {
+                        air[air_index as usize]
+                    };
+                    if activity_matter_block_changes(
+                        block, local_air, indices[0], tick, partition, seed,
+                    ) {
+                        return ActivitySeed::ACTIVE;
+                    }
+                }
+                lane_x += 1;
+            }
+            lane_y += 1;
+        }
+        partition += 1;
+    }
+
+    let mut heat_partition = 0_u32;
+    while heat_partition < 4 {
+        let mut half = 0_u32;
+        while half < 2 {
+            let mut lane_y = 0_u32;
+            while lane_y < ACTIVITY_TILE_LANES {
+                let mut lane_x = 0_u32;
+                while lane_x < ACTIVITY_TILE_LANES {
+                    let pair =
+                        activity_heat_pair(tile_x, tile_y, lane_x, lane_y, heat_partition, half);
+                    let first_index = activity_buffer_index(
+                        pair[0],
+                        pair[1],
+                        grid_width,
+                        grid_height,
+                        cells.len(),
+                    );
+                    let second_index = activity_buffer_index(
+                        pair[2],
+                        pair[3],
+                        grid_width,
+                        grid_height,
+                        cells.len(),
+                    );
+                    if first_index != ACTIVITY_INVALID_COORDINATE
+                        && second_index != ACTIVITY_INVALID_COORDINATE
+                        && activity_thermal_pair_changes(
+                            cells[first_index as usize],
+                            cells[second_index as usize],
+                        )
+                    {
+                        return ActivitySeed::ACTIVE;
+                    }
+                    lane_x += 1;
+                }
+                lane_y += 1;
+            }
+            half += 1;
+        }
+        heat_partition += 1;
+    }
+    ActivitySeed::INACTIVE
+}
+
+/// Computes the exact in-bounds Chebyshev-radius-one seed dilation for a tile.
+///
+/// Missing elements in a short defensive input slice are treated as inactive.
+/// Valid production buffers contain exactly `dimensions.count` elements.
+pub fn activity_halo_mask(
+    seeds: &[ActivitySeed],
+    dimensions: ActivityDimensions,
+    tile_x: u32,
+    tile_y: u32,
+) -> ActivityMask {
+    if dimensions.width == 0
+        || dimensions.height == 0
+        || tile_x >= dimensions.width
+        || tile_y >= dimensions.height
+    {
+        return ActivityMask::INACTIVE;
+    }
+    let min_x = if tile_x == 0 { 0 } else { tile_x - 1 };
+    let min_y = if tile_y == 0 { 0 } else { tile_y - 1 };
+    let max_x = if tile_x + 1 < dimensions.width {
+        tile_x + 1
+    } else {
+        tile_x
+    };
+    let max_y = if tile_y + 1 < dimensions.height {
+        tile_y + 1
+    } else {
+        tile_y
+    };
+    let mut value = 0_u32;
+    let mut y = min_y;
+    while y <= max_y {
+        let mut x = min_x;
+        while x <= max_x {
+            let index =
+                activity_buffer_index(x, y, dimensions.width, dimensions.height, seeds.len());
+            if index != ACTIVITY_INVALID_COORDINATE {
+                value |= seeds[index as usize].value;
+            }
+            x += 1;
+        }
+        y += 1;
+    }
+    ActivityMask { value }
+}
+
+fn activity_matter_indices(
+    origin_x: u32,
+    origin_y: u32,
+    width: u32,
+    height: u32,
+    length: usize,
+) -> [u32; 4] {
+    if origin_x >= width
+        || origin_y >= height
+        || origin_x == u32::MAX
+        || origin_y == u32::MAX
+        || origin_x + 1 >= width
+        || origin_y + 1 >= height
+    {
+        return [ACTIVITY_INVALID_COORDINATE; 4];
+    }
+    let indices = [
+        activity_buffer_index(origin_x, origin_y, width, height, length),
+        activity_buffer_index(origin_x + 1, origin_y, width, height, length),
+        activity_buffer_index(origin_x, origin_y + 1, width, height, length),
+        activity_buffer_index(origin_x + 1, origin_y + 1, width, height, length),
+    ];
+    if indices[0] == ACTIVITY_INVALID_COORDINATE
+        || indices[1] == ACTIVITY_INVALID_COORDINATE
+        || indices[2] == ACTIVITY_INVALID_COORDINATE
+        || indices[3] == ACTIVITY_INVALID_COORDINATE
+    {
+        [ACTIVITY_INVALID_COORDINATE; 4]
+    } else {
+        indices
+    }
+}
+
+fn activity_buffer_index(x: u32, y: u32, width: u32, height: u32, length: usize) -> u32 {
+    if width == 0 || x >= width || y >= height || y > (u32::MAX - x) / width {
+        return ACTIVITY_INVALID_COORDINATE;
+    }
+    let index = y * width + x;
+    if index == ACTIVITY_INVALID_COORDINATE || index as usize >= length {
+        ACTIVITY_INVALID_COORDINATE
+    } else {
+        index
+    }
+}
+
+fn cell_bits_equal(left: Cell, right: Cell) -> bool {
+    left.material_id == right.material_id
+        && left.flags_lifetime == right.flags_lifetime
+        && left.temperature.to_bits() == right.temperature.to_bits()
+        && left.aux == right.aux
 }
 
 /// Decoded signed Q3.5 target velocity from a tagged fan Wall.
@@ -2144,6 +2588,16 @@ pub const CELL_BYTES: usize = core::mem::size_of::<Cell>();
 pub const AIR_CELL_BYTES: usize = core::mem::size_of::<AirCell>();
 /// Compile-time AirDimensions ABI size.
 pub const AIR_DIMENSIONS_BYTES: usize = core::mem::size_of::<AirDimensions>();
+/// Compile-time activity-dimensions ABI size.
+pub const ACTIVITY_DIMENSIONS_BYTES: usize = core::mem::size_of::<ActivityDimensions>();
+/// Compile-time base-activity flag ABI size.
+pub const ACTIVITY_SEED_BYTES: usize = core::mem::size_of::<ActivitySeed>();
+/// Compile-time scheduled-activity mask ABI size.
+pub const ACTIVITY_MASK_BYTES: usize = core::mem::size_of::<ActivityMask>();
+/// Compile-time compact-tile index ABI size.
+pub const COMPACT_TILE_BYTES: usize = core::mem::size_of::<CompactTile>();
+/// Compile-time Vulkan indirect-dispatch command ABI size.
+pub const INDIRECT_DISPATCH_BYTES: usize = core::mem::size_of::<IndirectDispatch>();
 /// Compile-time fan-target ABI size.
 pub const FAN_TARGET_BYTES: usize = core::mem::size_of::<FanTarget>();
 /// Compile-time coarse source-accumulator ABI size.
@@ -2172,6 +2626,11 @@ mod tests {
         assert_eq!(CELL_BYTES, 16);
         assert_eq!(AIR_CELL_BYTES, 16);
         assert_eq!(AIR_DIMENSIONS_BYTES, 12);
+        assert_eq!(ACTIVITY_DIMENSIONS_BYTES, 12);
+        assert_eq!(ACTIVITY_SEED_BYTES, 4);
+        assert_eq!(ACTIVITY_MASK_BYTES, 4);
+        assert_eq!(COMPACT_TILE_BYTES, 4);
+        assert_eq!(INDIRECT_DISPATCH_BYTES, 12);
         assert_eq!(FAN_TARGET_BYTES, 8);
         assert_eq!(AIR_SOURCE_ACCUMULATOR_BYTES, 36);
         assert_eq!(CELL_AMBIENT_COUPLING_BYTES, 20);
@@ -2194,6 +2653,20 @@ mod tests {
         assert_eq!(core::mem::offset_of!(AirDimensions, width), 0);
         assert_eq!(core::mem::offset_of!(AirDimensions, height), 4);
         assert_eq!(core::mem::offset_of!(AirDimensions, count), 8);
+        assert_eq!(core::mem::align_of::<ActivityDimensions>(), 4);
+        assert_eq!(core::mem::offset_of!(ActivityDimensions, width), 0);
+        assert_eq!(core::mem::offset_of!(ActivityDimensions, height), 4);
+        assert_eq!(core::mem::offset_of!(ActivityDimensions, count), 8);
+        assert_eq!(core::mem::align_of::<ActivitySeed>(), 4);
+        assert_eq!(core::mem::offset_of!(ActivitySeed, value), 0);
+        assert_eq!(core::mem::align_of::<ActivityMask>(), 4);
+        assert_eq!(core::mem::offset_of!(ActivityMask, value), 0);
+        assert_eq!(core::mem::align_of::<CompactTile>(), 4);
+        assert_eq!(core::mem::offset_of!(CompactTile, tile_index), 0);
+        assert_eq!(core::mem::align_of::<IndirectDispatch>(), 4);
+        assert_eq!(core::mem::offset_of!(IndirectDispatch, group_count_x), 0);
+        assert_eq!(core::mem::offset_of!(IndirectDispatch, group_count_y), 4);
+        assert_eq!(core::mem::offset_of!(IndirectDispatch, group_count_z), 8);
         assert_eq!(core::mem::offset_of!(FanTarget, velocity_x), 0);
         assert_eq!(core::mem::offset_of!(FanTarget, velocity_y), 4);
         assert_eq!(core::mem::offset_of!(AirSourceAccumulator, fans), 4);
@@ -2268,6 +2741,283 @@ mod tests {
         assert_eq!(
             core::mem::offset_of!(OverlayPushConstants, pixels_per_point),
             16
+        );
+    }
+
+    #[test]
+    fn activity_extents_dimensions_and_reset_command_are_exact() {
+        assert_eq!(ACTIVITY_TILE_SIZE, 16);
+        assert_eq!(ACTIVITY_TILE_LANES, 8);
+        let cases = [
+            (0, 0),
+            (1, 1),
+            (2, 1),
+            (15, 1),
+            (16, 1),
+            (17, 2),
+            (31, 2),
+            (32, 2),
+            (33, 3),
+            (u32::MAX, 268_435_456),
+        ];
+        for (extent, expected) in cases {
+            assert_eq!(activity_extent(extent), expected);
+        }
+        assert_eq!(checked_activity_dimensions(0, 1), None);
+        assert_eq!(checked_activity_dimensions(1, 0), None);
+        assert_eq!(
+            checked_activity_dimensions(1920, 1080),
+            Some(ActivityDimensions {
+                width: 120,
+                height: 68,
+                count: 8_160,
+            })
+        );
+        assert_eq!(checked_activity_dimensions(u32::MAX, u32::MAX), None);
+        assert_eq!(
+            IndirectDispatch::RESET,
+            IndirectDispatch {
+                group_count_x: 0,
+                group_count_y: 1,
+                group_count_z: 1,
+            }
+        );
+        assert!(!ActivitySeed::INACTIVE.is_active());
+        assert!(ActivitySeed::ACTIVE.is_active());
+        assert!(!ActivityMask::INACTIVE.is_active());
+        assert!(ActivityMask { value: 8 }.is_active());
+    }
+
+    #[test]
+    fn activity_matter_mapping_exhaustively_preserves_global_origins() {
+        for tile_y in 0..4 {
+            for tile_x in 0..4 {
+                for partition in 0..4 {
+                    for lane_y in 0..ACTIVITY_TILE_LANES {
+                        for lane_x in 0..ACTIVITY_TILE_LANES {
+                            assert_eq!(
+                                activity_matter_origin(tile_x, tile_y, lane_x, lane_y, partition,),
+                                [
+                                    16 * tile_x + 2 * lane_x + (partition & 1),
+                                    16 * tile_y + 2 * lane_y + ((partition >> 1) & 1),
+                                ]
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        assert_eq!(activity_matter_origin(0, 0, 8, 0, 0), [u32::MAX; 2]);
+        assert_eq!(activity_matter_origin(0, 0, 0, 8, 0), [u32::MAX; 2]);
+        assert_eq!(activity_matter_origin(0, 0, 0, 0, 4), [u32::MAX; 2]);
+        assert_eq!(activity_matter_origin(0, 0, 7, 7, 3), [15, 15]);
+    }
+
+    #[test]
+    fn activity_heat_mapping_exhaustively_covers_both_tile_halves() {
+        for tile_y in 0..3 {
+            for tile_x in 0..3 {
+                for partition in 0..4 {
+                    for half in 0..2 {
+                        for lane_y in 0..ACTIVITY_TILE_LANES {
+                            for lane_x in 0..ACTIVITY_TILE_LANES {
+                                let expected = if partition < 2 {
+                                    let first_x = 16 * tile_x + 2 * lane_x + (partition & 1);
+                                    let first_y = 16 * tile_y + lane_y + 8 * half;
+                                    [first_x, first_y, first_x + 1, first_y]
+                                } else {
+                                    let first_x = 16 * tile_x + lane_x + 8 * half;
+                                    let first_y = 16 * tile_y + 2 * lane_y + (partition & 1);
+                                    [first_x, first_y, first_x, first_y + 1]
+                                };
+                                assert_eq!(
+                                    activity_heat_pair(
+                                        tile_x, tile_y, lane_x, lane_y, partition, half,
+                                    ),
+                                    expected
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert_eq!(activity_heat_pair(0, 0, 8, 0, 0, 0), [u32::MAX; 4]);
+        assert_eq!(activity_heat_pair(0, 0, 0, 8, 0, 0), [u32::MAX; 4]);
+        assert_eq!(activity_heat_pair(0, 0, 0, 0, 4, 0), [u32::MAX; 4]);
+        assert_eq!(activity_heat_pair(0, 0, 0, 0, 0, 2), [u32::MAX; 4]);
+        assert_eq!(activity_heat_pair(0, 0, 7, 7, 1, 1), [15, 15, 16, 15]);
+        assert_eq!(activity_heat_pair(0, 0, 7, 7, 3, 1), [15, 15, 15, 16]);
+    }
+
+    #[test]
+    fn activity_primitives_compare_every_complete_cell_bit() {
+        let negative_zero = Cell {
+            temperature: -0.0,
+            ..Cell::default()
+        };
+        let positive_zero = Cell {
+            temperature: 0.0,
+            ..Cell::default()
+        };
+        assert!(!cell_bits_equal(negative_zero, positive_zero));
+        assert!(!cell_bits_equal(
+            Cell {
+                flags_lifetime: 1,
+                ..Cell::default()
+            },
+            Cell::default()
+        ));
+        assert!(!cell_bits_equal(
+            Cell {
+                aux: 1,
+                ..Cell::default()
+            },
+            Cell::default()
+        ));
+
+        let invalid_empty = Cell {
+            temperature: f32::NAN,
+            aux: 0xA5A5_5A5A,
+            ..Cell::default()
+        };
+        assert!(activity_thermal_pair_changes(
+            invalid_empty,
+            Cell::default()
+        ));
+        assert!(!activity_thermal_pair_changes(
+            Cell::default(),
+            Cell::default()
+        ));
+
+        let stable = [
+            Cell::default(),
+            Cell::with_material(MaterialId::Sand),
+            Cell::with_material(MaterialId::Wall),
+            Cell::with_material(MaterialId::Wall),
+        ];
+        assert!(!activity_matter_block_changes(
+            stable,
+            AirCell::default(),
+            68,
+            0,
+            0,
+            7,
+        ));
+        let wind = AirCell {
+            velocity_x: -4.0,
+            ..AirCell::default()
+        };
+        assert!(
+            (0..512).any(|tick| { activity_matter_block_changes(stable, wind, 68, tick, 0, 7) })
+        );
+        assert!(
+            (0..512).any(|tick| { !activity_matter_block_changes(stable, wind, 68, tick, 0, 7) })
+        );
+    }
+
+    #[test]
+    fn activity_tile_probe_is_exact_for_empty_heat_wind_and_partial_worlds() {
+        extern crate std;
+
+        let empty_cells = std::vec![Cell::default(); 16 * 16];
+        let mut air = std::vec![AirCell::default(); 4 * 4];
+        assert_eq!(
+            activity_tile_seed(&empty_cells, &air, 16, 16, 0, 0, 0, 7),
+            ActivitySeed::INACTIVE
+        );
+        assert_eq!(
+            activity_tile_seed(&empty_cells, &air, 16, 16, 1, 0, 0, 7),
+            ActivitySeed::INACTIVE
+        );
+
+        let mut heat_cells = empty_cells.clone();
+        heat_cells[0] = Cell {
+            temperature: 200.0,
+            ..Cell::with_material(MaterialId::Metal)
+        };
+        heat_cells[1] = Cell {
+            temperature: -100.0,
+            ..Cell::with_material(MaterialId::Metal)
+        };
+        assert_eq!(
+            activity_tile_seed(&heat_cells, &air, 16, 16, 0, 0, 0, 7),
+            ActivitySeed::ACTIVE
+        );
+
+        let mut wind_cells = std::vec![Cell::with_material(MaterialId::Wall); 16 * 16];
+        wind_cells[4 * 16 + 4] = Cell::default();
+        wind_cells[4 * 16 + 5] = Cell::with_material(MaterialId::Sand);
+        assert_eq!(
+            activity_tile_seed(&wind_cells, &air, 16, 16, 0, 0, 0, 7),
+            ActivitySeed::INACTIVE
+        );
+        air[5] = AirCell {
+            velocity_x: -4.0,
+            ..AirCell::default()
+        };
+        let accepted_tick = (0..512)
+            .find(|&tick| activity_tile_seed(&wind_cells, &air, 16, 16, 0, 0, tick, 7).is_active())
+            .expect("one frozen counter tick must accept wind movement");
+        assert!(activity_tile_seed(&wind_cells, &air, 16, 16, 0, 0, accepted_tick, 7,).is_active());
+
+        let extents = [1_u32, 2, 15, 16, 17, 31, 32, 33];
+        for height in extents {
+            for width in extents {
+                let cells = std::vec![Cell::default(); (width * height) as usize];
+                let air = std::vec![
+                    AirCell::default();
+                    (air_extent(width) * air_extent(height)) as usize
+                ];
+                let dimensions = checked_activity_dimensions(width, height).unwrap();
+                for tile_y in 0..dimensions.height {
+                    for tile_x in 0..dimensions.width {
+                        assert_eq!(
+                            activity_tile_seed(&cells, &air, width, height, tile_x, tile_y, 91, 23,),
+                            ActivitySeed::INACTIVE
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn activity_halo_is_exact_three_by_three_dilation() {
+        extern crate std;
+
+        let dimensions = ActivityDimensions {
+            width: 5,
+            height: 4,
+            count: 20,
+        };
+        for seed_y in 0..dimensions.height {
+            for seed_x in 0..dimensions.width {
+                let mut seeds = std::vec![ActivitySeed::INACTIVE; dimensions.count as usize];
+                seeds[(seed_y * dimensions.width + seed_x) as usize] = ActivitySeed::ACTIVE;
+                for tile_y in 0..dimensions.height {
+                    for tile_x in 0..dimensions.width {
+                        let expected = tile_x.abs_diff(seed_x) <= 1 && tile_y.abs_diff(seed_y) <= 1;
+                        assert_eq!(
+                            activity_halo_mask(&seeds, dimensions, tile_x, tile_y).is_active(),
+                            expected
+                        );
+                    }
+                }
+            }
+        }
+
+        let mut exact_or = std::vec![ActivitySeed::INACTIVE; dimensions.count as usize];
+        exact_or[0].value = 2;
+        exact_or[6].value = 4;
+        assert_eq!(activity_halo_mask(&exact_or, dimensions, 0, 0).value, 6);
+        assert_eq!(
+            activity_halo_mask(&exact_or[..1], dimensions, 1, 1).value,
+            2
+        );
+        assert_eq!(
+            activity_halo_mask(&exact_or, dimensions, dimensions.width, 0),
+            ActivityMask::INACTIVE
         );
     }
 
