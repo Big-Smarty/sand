@@ -33,7 +33,11 @@ Last updated: 2026-07-11
 
 ## Not started
 
-- Interactive UI renderer, saves, heat, air, activity scheduling, performance tuning, and release packaging.
+- Heat, air, activity scheduling, performance tuning, and release packaging.
+
+## In progress
+
+- Phase 5 egui input, TaskGraph overlay rendering, interaction tools/camera/control state, explicit screenshots, and bounded versioned persistence. Architecture, binary format, synchronization, and acceptance tests were frozen before implementation.
 
 ## Latest verification
 
