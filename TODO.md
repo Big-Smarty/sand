@@ -29,8 +29,8 @@ Last reviewed: 2026-07-11
 - [x] Differentially test hourglass, competing-grain, boundary, odd-dimension, and conservation scenarios on GPU.
 ## Phase 4 — Generic materials and presentation
 
-- [ ] Begin Phase 4 only after the Phase 3 exit gate is recorded and `ROADMAP.md` is checked.
-- [ ] Expand the detailed Phase 4 design and acceptance scenarios before implementation.
+- [x] Begin Phase 4 only after the Phase 3 exit gate is recorded and `ROADMAP.md` is checked.
+- [x] Expand the detailed Phase 4 design and acceptance scenarios before implementation.
 - [ ] Add shared material metadata for Stone, Metal, Water, Oil, and Smoke.
 - [ ] Implement generic solid, powder, liquid, and gas behavior and differential scenarios.
 - [ ] Replace the presentation test color with direct authoritative-cell rendering and debug counters.

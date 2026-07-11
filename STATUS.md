@@ -28,7 +28,11 @@ Last updated: 2026-07-11
 
 ## Not started
 
-- Generic Stone/Metal/Water/Oil/Smoke behavior, material simulation rendering, interactive UI renderer, saves, heat, air, activity scheduling, performance tuning, and release packaging.
+- Interactive UI renderer, saves, heat, air, activity scheduling, performance tuning, and release packaging.
+
+## In progress
+
+- Phase 4 metadata, generic Stone/Metal/Water/Oil/Smoke behavior, debug counters, and direct authoritative-cell presentation. The ABI, rule ordering, synchronization, and acceptance fixtures were frozen before implementation.
 
 ## Latest verification
 
