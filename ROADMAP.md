@@ -4,8 +4,8 @@ Each phase has a detailed checklist and an objective exit gate. Phase status is 
 
 - [x] 1. [Research, governance, and GPU probe](docs/roadmap/phase-01.md)
 - [x] 2. [Vulkan application and TaskGraph lifecycle](docs/roadmap/phase-02.md)
-- [ ] 3. [Authoritative state and core matter CA](docs/roadmap/phase-03.md) — next
-- [ ] 4. [Generic materials and presentation](docs/roadmap/phase-04.md)
+- [x] 3. [Authoritative state and core matter CA](docs/roadmap/phase-03.md)
+- [ ] 4. [Generic materials and presentation](docs/roadmap/phase-04.md) — next
 - [ ] 5. [Interactive sandbox and persistence](docs/roadmap/phase-05.md)
 - [ ] 6. [Thermal phases and combustion](docs/roadmap/phase-06.md)
 - [ ] 7. [Pressure, velocity, and ambient heat](docs/roadmap/phase-07.md)

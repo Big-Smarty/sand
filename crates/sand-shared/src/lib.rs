@@ -152,16 +152,31 @@ pub const fn counter_hash(mut value: u32) -> u32 {
     value ^ (value >> 16)
 }
 
-/// Produces a scheduling-independent random word from simulation counters.
+/// Produces a scheduling-independent Philox-style random word from counters.
 ///
-/// This is a portable counter-based stream: it has no mutable RNG state and
-/// uses only 32-bit integer operations supported by the Phase 3 shader target.
+/// The stream uses repeated keyed multiplication/xor rounds and a Weyl key
+/// schedule in the style of Philox. It deliberately stays in 32 bits instead
+/// of reproducing Random123's wide multiply, which would require optional
+/// shader-int64 support on the Phase 3 target.
 pub const fn counter_random(index: u32, tick: u32, partition: u32, seed: u32) -> u32 {
-    let counter = index
-        ^ tick.wrapping_mul(0x9e37_79b9)
-        ^ partition.wrapping_mul(0x85eb_ca6b)
-        ^ seed.rotate_left(11);
-    counter_hash(counter_hash(counter) ^ seed.wrapping_mul(0xc2b2_ae35))
+    let mut word = index ^ tick.wrapping_mul(0x9e37_79b9) ^ partition.wrapping_mul(0x85eb_ca6b);
+    let mut key = seed ^ tick.rotate_left(13) ^ partition.rotate_right(7);
+    word = philox_style_round(word, key);
+    key = key.wrapping_add(0x9e37_79b9);
+    word = philox_style_round(word, key);
+    key = key.wrapping_add(0x9e37_79b9);
+    word = philox_style_round(word, key);
+    key = key.wrapping_add(0x9e37_79b9);
+    word = philox_style_round(word, key);
+    key = key.wrapping_add(0x9e37_79b9);
+    word = philox_style_round(word, key);
+    key = key.wrapping_add(0x9e37_79b9);
+    philox_style_round(word, key)
+}
+
+const fn philox_style_round(word: u32, key: u32) -> u32 {
+    let product = word.wrapping_mul(0xd256_d193);
+    product ^ product.rotate_right(15) ^ key
 }
 
 /// Applies the Empty/Wall/Sand rule to one row-major 2×2 block.

@@ -2,10 +2,12 @@
 
 pub mod context;
 pub mod presentation;
+pub mod simulation;
 pub mod taskgraph_backend;
 
 pub use context::{GpuContext, GpuContextConfig, GpuInitError};
 pub use presentation::{FrameOutcome, Presentation, PresentationError};
+pub use simulation::{GpuSimulation, SimulationError};
 
 use std::sync::Arc;
 use vulkano::{

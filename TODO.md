@@ -2,7 +2,7 @@
 
 This file is the actionable work queue. `ROADMAP.md` owns phase completion, while `STATUS.md` describes the current overall state. Check an item only after its stated behavior is implemented, documented, and verified.
 
-Last reviewed: 2026-07-10
+Last reviewed: 2026-07-11
 
 ## Phase 2 — Vulkan application and TaskGraph lifecycle
 
@@ -17,17 +17,23 @@ Last reviewed: 2026-07-10
 - [x] Add a repeatable headless/windowed Phase 2 validation procedure.
 - [x] Update the GPU lifecycle, synchronization, shader, and buffer documentation with verified behavior.
 
-## Later phases
+## Phase 3 — Authoritative state and core matter CA
 
 - [x] Begin Phase 3 only after the Phase 2 exit gate is recorded and `ROADMAP.md` is checked.
 - [x] Review and document the Phase 3 authoritative-grid architecture and acceptance tests before allocation.
 - [x] Verify the shared material/cell/random ABI and scalar four-partition oracle.
-- [ ] Coalesce and upload deterministic non-overlapping edit batches.
-- [ ] Allocate the authoritative device-local `Cell` grid through TaskGraph `Resources`.
+- [x] Coalesce and upload deterministic non-overlapping edit batches.
+- [x] Allocate the authoritative device-local `Cell` grid through TaskGraph `Resources`.
 - [x] Compile rust-gpu edit and Empty/Wall/Sand Margolus kernels.
-- [ ] Build four ordered compute nodes with complete access declarations.
-- [ ] Differentially test hourglass, competing-grain, boundary, odd-dimension, and conservation scenarios on GPU.
-- [ ] Convert newly discovered later-phase work into the corresponding detailed phase document before implementation.
+- [x] Build four ordered compute nodes with complete access declarations.
+- [x] Differentially test hourglass, competing-grain, boundary, odd-dimension, and conservation scenarios on GPU.
+## Phase 4 — Generic materials and presentation
+
+- [ ] Begin Phase 4 only after the Phase 3 exit gate is recorded and `ROADMAP.md` is checked.
+- [ ] Expand the detailed Phase 4 design and acceptance scenarios before implementation.
+- [ ] Add shared material metadata for Stone, Metal, Water, Oil, and Smoke.
+- [ ] Implement generic solid, powder, liquid, and gas behavior and differential scenarios.
+- [ ] Replace the presentation test color with direct authoritative-cell rendering and debug counters.
 
 ## Maintenance
 

@@ -1,11 +1,11 @@
 # Project status
 
-Last updated: 2026-07-10
+Last updated: 2026-07-11
 
 ## Overall
 
-- Completed roadmap phases: 2 of 10 (20%).
-- Next phase: Phase 3 — authoritative state and core matter CA.
+- Completed roadmap phases: 3 of 10 (30%).
+- Next phase: Phase 4 — generic materials and presentation.
 - Release state: pre-alpha; no playable simulation yet.
 - Working tree expectation: clean after each verified commit.
 
@@ -22,15 +22,13 @@ Last updated: 2026-07-10
 - Winit 0.30 window shell with current egui/egui-winit dependencies.
 - Portable shared material decoding/counter randomness and a property-tested scalar Empty/Wall/Sand four-partition oracle.
 - Independently validated rust-gpu edit and 8×8-workgroup Margolus partition entry points sharing the oracle's pure 2×2 rule.
-
-## In progress
-
-- Phase 3 rust-gpu matter kernels and authoritative TaskGraph grid allocation.
+- Deterministically coalesced edit upload, exact device-preferred authoritative `Cell` grid, and explicit full-grid Empty initialization.
+- Five-node linear compute TaskGraph (`apply edits → p0 → p1 → p2 → p3`) with complete storage access declarations and raw-descriptor identity proofs.
+- Test-only staged transfer readback and validation-enabled full-cell differential coverage for hourglass, competing grains, boundaries, odd/tiny dimensions, and conservation.
 
 ## Not started
 
-- Authoritative GPU cell grid and Margolus matter update (scalar oracle complete; GPU path not yet implemented).
-- Material simulation rendering, interactive UI renderer, saves, heat, air, activity scheduling, performance tuning, and release packaging.
+- Generic Stone/Metal/Water/Oil/Smoke behavior, material simulation rendering, interactive UI renderer, saves, heat, air, activity scheduling, performance tuning, and release packaging.
 
 ## Latest verification
 
@@ -38,6 +36,7 @@ Last updated: 2026-07-10
 - `cargo test --workspace`: passed.
 - `spirv-val --target-env vulkan1.2 assets/shaders/generated/sand_shaders.spv`: passed.
 - `SAND_GPU_TESTS=1 cargo test -p sand-engine --lib`: passed on AMD RADV with Vulkan validation and synchronization validation.
+- The same validation-enabled GPU suite passed full-cell Phase 3 differential exit scenarios through the production five-node graph and staged readback.
 - `RUST_LOG=info target/debug/sand-app`: presented continuously on Wayland/niri with validation enabled; compositor resize and close were exercised without validation errors.
 
 ## Known risks

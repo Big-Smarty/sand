@@ -14,3 +14,6 @@ thiserror.workspace = true
 tracing.workspace = true
 vulkano = { git = "https://github.com/vulkano-rs/vulkano", rev = "de25be62563a856f5139e27bcd4d7b721ee807a3", default-features = false, features = ["raw_window_handle"] }
 vulkano-taskgraph = { git = "https://github.com/vulkano-rs/vulkano", rev = "de25be62563a856f5139e27bcd4d7b721ee807a3" }
+
+[dev-dependencies]
+sand-reference = { path = "../sand-reference" }
