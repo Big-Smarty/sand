@@ -1,6 +1,6 @@
 # Synchronization
 
-TaskGraph edges express happens-before; access declarations express stage/access/layout requirements. One queue and one flight serialize the persistent grid. Host writes occur only after the flight wait and are flushed before transfer. Every phase boundary is a separate node or has an explicit compute barrier.
+TaskGraph edges express happens-before; access declarations express stage/access/layout requirements. One queue and one flight serialize the persistent grid. Host writes occur only after the flight wait and are flushed before submission. Every phase boundary is a separate node or has an explicit compute barrier.
 
 The single `Resources` collection owned by `GpuContext` is the source of truth for resource access state. All buffers, images, swapchains, and flights associated with the device must be created or registered through it. Subsystems receive references or typed IDs; they must never create another `Resources` collection.
 
@@ -11,3 +11,7 @@ The presentation graph declares the current swapchain image as a color-attachmen
 The Phase 3 matter graph has a declared host write on the edit upload buffer. Its edit node declares edit storage-read and authoritative-grid storage-write. Four distinct partition nodes each declare authoritative-grid storage-read and storage-write, with explicit edges `edit → p0 → p1 → p2 → p3`; the compiler therefore inserts a whole-buffer compute write-to-read/write barrier between every pass. `GpuSimulation::step` waits the oldest single-flight frame before rewriting edits or executing the graph. Raw descriptors name the exact physical buffers represented by those access IDs.
 
 Diagnostic readback is a separate operation after the simulation flight is idle: it declares grid copy-transfer-read and staging copy-transfer-write, waits completion, then declares staging host-read. No authoritative-grid host access is declared or performed.
+
+Phase 4 appends a statistics node after partition 3. Its counter reset is a graph-declared host write recorded through `TaskContext`; submission flushes it before the node's queue-family-scope atomic storage read/writes. The node declares grid compute-storage-read and counter compute-storage-read/write, and the explicit `p3 → statistics` edge provides its happens-before path.
+
+Simulation and presentation remain separate compiled graphs but share `Resources`, queue, `Flight(1)`, the physical grid, and a context-owned execution mutex. Every public simulation step, counter read, presentation render, idle wait, diagnostic transfer, and simulation drop locks that gate across wait/map/execute. This turns the unsafe no-overlapping-graphs precondition into a safe API invariant. Sequential state tracking then establishes statistics/grid compute writes → presentation fragment read, and the next simulation wait/gate establishes presentation fragment read → subsequent compute writes.

@@ -1,8 +1,12 @@
 //! Authoritative GPU cell grid and ordered Phase 3 matter graph.
 
-use std::{mem::size_of, slice, sync::Arc};
+use std::{
+    mem::size_of,
+    slice,
+    sync::{Arc, Mutex},
+};
 
-use sand_shared::{Cell, EditCell, MaterialId, SimPushConstants};
+use sand_shared::{Cell, DebugCounters, EditCell, MaterialId, SimPushConstants};
 use thiserror::Error;
 use vulkano::{
     buffer::{Buffer, BufferCreateInfo, BufferUsage},
@@ -73,17 +77,28 @@ struct SimulationWorld {
 /// small validation worlds.
 pub struct GpuSimulation {
     resources: Arc<vulkano_taskgraph::resource::Resources>,
-    #[cfg(test)]
     queue: Arc<vulkano::device::Queue>,
     flight: Id<vulkano_taskgraph::resource::Flight>,
-    #[cfg(test)]
+    execution_gate: Arc<Mutex<()>>,
     cells: Id<Buffer>,
+    counters: Id<Buffer>,
     #[cfg(test)]
     readback: Id<Buffer>,
+    #[cfg(test)]
+    test_upload: Id<Buffer>,
     graph: ExecutableTaskGraph<SimulationWorld>,
     world: SimulationWorld,
     cell_count: u32,
     tick: u32,
+}
+
+pub(crate) struct SimulationRenderSource {
+    pub(crate) resources: Arc<vulkano_taskgraph::resource::Resources>,
+    pub(crate) flight: Id<vulkano_taskgraph::resource::Flight>,
+    pub(crate) execution_gate: Arc<Mutex<()>>,
+    pub(crate) cells: Id<Buffer>,
+    pub(crate) width: u32,
+    pub(crate) height: u32,
 }
 
 impl GpuSimulation {
@@ -124,7 +139,9 @@ impl GpuSimulation {
         let cells = resources
             .create_buffer(
                 &BufferCreateInfo {
-                    usage: BufferUsage::STORAGE_BUFFER | BufferUsage::TRANSFER_SRC,
+                    usage: BufferUsage::STORAGE_BUFFER
+                        | BufferUsage::TRANSFER_SRC
+                        | BufferUsage::TRANSFER_DST,
                     ..Default::default()
                 },
                 &AllocationCreateInfo {
@@ -150,6 +167,20 @@ impl GpuSimulation {
                     .ok_or_else(|| SimulationError::Create("edit layout overflow".into()))?,
             )
             .map_err(|error| SimulationError::Create(error.to_string()))?;
+        let counters = resources
+            .create_buffer(
+                &BufferCreateInfo {
+                    usage: BufferUsage::STORAGE_BUFFER,
+                    ..Default::default()
+                },
+                &AllocationCreateInfo {
+                    memory_type_filter: MemoryTypeFilter::PREFER_HOST
+                        | MemoryTypeFilter::HOST_RANDOM_ACCESS,
+                    ..Default::default()
+                },
+                DeviceLayout::new_sized::<DebugCounters>(),
+            )
+            .map_err(|error| SimulationError::Create(error.to_string()))?;
         #[cfg(test)]
         let readback = resources
             .create_buffer(
@@ -166,17 +197,35 @@ impl GpuSimulation {
                     .ok_or_else(|| SimulationError::Create("readback layout overflow".into()))?,
             )
             .map_err(|error| SimulationError::Create(error.to_string()))?;
+        #[cfg(test)]
+        let test_upload = resources
+            .create_buffer(
+                &BufferCreateInfo {
+                    usage: BufferUsage::TRANSFER_SRC,
+                    ..Default::default()
+                },
+                &AllocationCreateInfo {
+                    memory_type_filter: MemoryTypeFilter::PREFER_HOST
+                        | MemoryTypeFilter::HOST_SEQUENTIAL_WRITE,
+                    ..Default::default()
+                },
+                DeviceLayout::new_unsized::<[Cell]>(cell_count as u64)
+                    .ok_or_else(|| SimulationError::Create("test upload layout overflow".into()))?,
+            )
+            .map_err(|error| SimulationError::Create(error.to_string()))?;
 
         let module = super::load_shader_module(context.device())
             .map_err(|error| SimulationError::Create(error.to_string()))?;
         let edit_pipeline = create_compute_pipeline(context, &module, "apply_edits")?;
         let matter_pipeline = create_compute_pipeline(context, &module, "matter_partition")?;
+        let statistics_pipeline = create_compute_pipeline(context, &module, "count_materials")?;
         let allocator = Arc::new(StandardDescriptorSetAllocator::new(
             context.device(),
             &Default::default(),
         ));
         let physical_cells = resources.buffer(cells).buffer().clone();
         let physical_edits = resources.buffer(edits).buffer().clone();
+        let physical_counters = resources.buffer(counters).buffer().clone();
         let edit_set = DescriptorSet::new(
             &allocator,
             &edit_pipeline.layout().set_layouts()[0],
@@ -212,9 +261,32 @@ impl GpuSimulation {
             &[],
         )
         .map_err(|error| SimulationError::Create(error.to_string()))?;
+        let statistics_set = DescriptorSet::new(
+            &allocator,
+            &statistics_pipeline.layout().set_layouts()[0],
+            &[
+                WriteDescriptorSet::buffer(
+                    0,
+                    &DescriptorBufferInfo {
+                        buffer: Some(&physical_cells),
+                        ..Default::default()
+                    },
+                ),
+                WriteDescriptorSet::buffer(
+                    1,
+                    &DescriptorBufferInfo {
+                        buffer: Some(&physical_counters),
+                        ..Default::default()
+                    },
+                ),
+            ],
+            &[],
+        )
+        .map_err(|error| SimulationError::Create(error.to_string()))?;
 
         let mut task_graph = TaskGraph::new(resources);
         task_graph.add_host_buffer_access(edits, HostAccessType::Write);
+        task_graph.add_host_buffer_access(counters, HostAccessType::Write);
         let edit_node = task_graph
             .create_task_node(
                 "apply coalesced edits",
@@ -223,7 +295,7 @@ impl GpuSimulation {
                     pipeline: edit_pipeline,
                     descriptor_set: edit_set,
                     kind: ComputeKind::Edits,
-                    edit_buffer: Some(edits),
+                    host_buffer: Some(edits),
                 },
             )
             .buffer_access(cells, AccessTypes::COMPUTE_SHADER_STORAGE_WRITE)
@@ -239,7 +311,7 @@ impl GpuSimulation {
                         pipeline: matter_pipeline.clone(),
                         descriptor_set: matter_set.clone(),
                         kind: ComputeKind::Matter(partition),
-                        edit_buffer: None,
+                        host_buffer: None,
                     },
                 )
                 .buffer_access(
@@ -253,10 +325,33 @@ impl GpuSimulation {
                 .map_err(|error| SimulationError::Create(error.to_string()))?;
             previous = node;
         }
+        let statistics_node = task_graph
+            .create_task_node(
+                "material statistics",
+                QueueFamilyType::Compute,
+                ComputeTask {
+                    pipeline: statistics_pipeline,
+                    descriptor_set: statistics_set,
+                    kind: ComputeKind::Statistics,
+                    host_buffer: Some(counters),
+                },
+            )
+            .buffer_access(cells, AccessTypes::COMPUTE_SHADER_STORAGE_READ)
+            .buffer_access(
+                counters,
+                AccessTypes::COMPUTE_SHADER_STORAGE_READ
+                    | AccessTypes::COMPUTE_SHADER_STORAGE_WRITE,
+            )
+            .build();
+        task_graph
+            .add_edge(previous, statistics_node)
+            .map_err(|error| SimulationError::Create(error.to_string()))?;
 
         // SAFETY: every node uses the context's compute-capable queue and only
         // accesses buffers from the same Resources collection. Conflicting
-        // cell accesses are totally ordered edit -> partition 0 -> 1 -> 2 -> 3.
+        // cell accesses are totally ordered edit -> p0 -> p1 -> p2 -> p3 ->
+        // statistics. The statistics task's declared host counter reset occurs
+        // before its declared atomic storage read/write dispatch.
         let graph = unsafe {
             task_graph.compile(&CompileInfo {
                 queues: &[context.queue()],
@@ -269,13 +364,15 @@ impl GpuSimulation {
 
         let mut simulation = Self {
             resources: resources.clone(),
-            #[cfg(test)]
             queue: context.queue().clone(),
             flight: context.flight(),
-            #[cfg(test)]
+            execution_gate: context.execution_gate().clone(),
             cells,
+            counters,
             #[cfg(test)]
             readback,
+            #[cfg(test)]
+            test_upload,
             graph,
             world: SimulationWorld {
                 constants: SimPushConstants {
@@ -307,6 +404,8 @@ impl GpuSimulation {
 
     /// Uploads a coalesced edit batch and executes all four ordered partitions.
     pub fn step(&mut self, edits: &EditBatch) -> Result<(), SimulationError> {
+        let gate = self.execution_gate.clone();
+        let _execution = gate.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         self.resources
             .flight(self.flight)
             .wait(None)
@@ -332,6 +431,98 @@ impl GpuSimulation {
         self.tick
     }
 
+    /// Waits for the statistics pass and returns the latest compact counters.
+    ///
+    /// This reads only the dedicated diagnostic buffer; the authoritative grid
+    /// remains GPU-owned. Call it at a debug cadence because it waits the flight.
+    pub fn debug_counters(&self) -> Result<DebugCounters, SimulationError> {
+        let gate = self.execution_gate.clone();
+        let _execution = gate.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        self.resources
+            .flight(self.flight)
+            .wait_idle()
+            .map_err(|error| SimulationError::FlightWait(error.to_string()))?;
+        let mut output = DebugCounters::default();
+        // SAFETY: the prior statistics dispatch is idle, the counter allocation
+        // is host-visible, this is its only current access, and the complete
+        // host read is declared before TaskContext maps it.
+        unsafe {
+            vulkano_taskgraph::execute(
+                &self.queue,
+                &self.resources,
+                self.flight,
+                |_command_buffer, context| {
+                    output = *context.read_buffer::<DebugCounters>(self.counters, ..);
+                    Ok(())
+                },
+                [(self.counters, HostAccessType::Read)],
+                [],
+                [],
+            )
+        }
+        .map_err(|error| SimulationError::Execute(error.to_string()))?;
+        Ok(output)
+    }
+
+    pub(crate) fn render_source(&self) -> SimulationRenderSource {
+        SimulationRenderSource {
+            resources: self.resources.clone(),
+            flight: self.flight,
+            execution_gate: self.execution_gate.clone(),
+            cells: self.cells,
+            width: self.world.constants.width,
+            height: self.world.constants.height,
+        }
+    }
+
+    #[cfg(test)]
+    fn overwrite_cells_for_test(&self, cells: &[Cell]) -> Result<(), SimulationError> {
+        use vulkano_taskgraph::command_buffer::CopyBufferInfo;
+
+        assert_eq!(cells.len(), self.cell_count as usize);
+        let gate = self.execution_gate.clone();
+        let _execution = gate.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        self.resources
+            .flight(self.flight)
+            .wait_idle()
+            .map_err(|error| SimulationError::FlightWait(error.to_string()))?;
+        // SAFETY: the flight is idle, the test owns the simulation, both exact
+        // physical buffers and complete host/copy accesses are declared, and
+        // their Cell layouts and transfer usages match.
+        unsafe {
+            vulkano_taskgraph::execute(
+                &self.queue,
+                &self.resources,
+                self.flight,
+                |command_buffer, context| {
+                    let byte_len = std::mem::size_of_val(cells) as u64;
+                    context
+                        .write_buffer::<[Cell]>(self.test_upload, ..byte_len)
+                        .copy_from_slice(cells);
+                    // SAFETY: source and destination are the exact declared
+                    // equal-sized buffers; the default region copies all cells.
+                    command_buffer.copy_buffer(&CopyBufferInfo {
+                        src_buffer: self.test_upload,
+                        dst_buffer: self.cells,
+                        ..Default::default()
+                    });
+                    Ok(())
+                },
+                [(self.test_upload, HostAccessType::Write)],
+                [
+                    (self.test_upload, AccessTypes::COPY_TRANSFER_READ),
+                    (self.cells, AccessTypes::COPY_TRANSFER_WRITE),
+                ],
+                [],
+            )
+        }
+        .map_err(|error| SimulationError::Execute(error.to_string()))?;
+        self.resources
+            .flight(self.flight)
+            .wait_idle()
+            .map_err(|error| SimulationError::FlightWait(error.to_string()))
+    }
+
     /// Reads the authoritative cells after waiting idle for differential tests.
     ///
     /// This deliberately compiles a separate declared host-read graph and is
@@ -341,6 +532,8 @@ impl GpuSimulation {
     pub fn readback_for_test(&self) -> Result<Vec<Cell>, SimulationError> {
         use vulkano_taskgraph::command_buffer::CopyBufferInfo;
 
+        let gate = self.execution_gate.clone();
+        let _execution = gate.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         self.resources
             .flight(self.flight)
             .wait_idle()
@@ -405,6 +598,8 @@ impl Drop for GpuSimulation {
         // Raw-bound descriptors and pipelines stored in the graph must outlive
         // every submitted command that references them. Keep the owner alive
         // until its single flight is idle; drop cannot report device failure.
+        let gate = self.execution_gate.clone();
+        let _execution = gate.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         let _ = self.resources.flight(self.flight).wait_idle();
     }
 }
@@ -432,13 +627,14 @@ fn create_compute_pipeline(
 enum ComputeKind {
     Edits,
     Matter(u32),
+    Statistics,
 }
 
 struct ComputeTask {
     pipeline: Arc<ComputePipeline>,
     descriptor_set: Arc<DescriptorSet>,
     kind: ComputeKind,
-    edit_buffer: Option<Id<Buffer>>,
+    host_buffer: Option<Id<Buffer>>,
 }
 
 impl Task for ComputeTask {
@@ -461,14 +657,18 @@ impl Task for ComputeTask {
                     1,
                 ]
             }
+            ComputeKind::Statistics => [(constants.width * constants.height).div_ceil(64), 1, 1],
         };
         if groups[0] == 0 || groups[1] == 0 {
             return Ok(());
         }
         if matches!(self.kind, ComputeKind::Edits) {
             let byte_len = (world.edits.len() * size_of::<EditCell>()) as u64;
-            let mapped = context.write_buffer::<[EditCell]>(self.edit_buffer(), ..byte_len);
+            let mapped = context.write_buffer::<[EditCell]>(self.host_buffer(), ..byte_len);
             mapped.copy_from_slice(&world.edits);
+        } else if matches!(self.kind, ComputeKind::Statistics) {
+            *context.write_buffer::<DebugCounters>(self.host_buffer(), ..) =
+                DebugCounters::default();
         }
         // SAFETY: the pipeline is a compute pipeline built from this task's
         // shader entry point and all required dynamic state is supplied below.
@@ -496,15 +696,15 @@ impl Task for ComputeTask {
 }
 
 impl ComputeTask {
-    fn edit_buffer(&self) -> Id<Buffer> {
-        // The ID is needed for TaskContext's declared host write. Only the edit
-        // task calls this helper; the descriptor itself intentionally does not
-        // expose its bound resource IDs.
+    fn host_buffer(&self) -> Id<Buffer> {
+        // The ID is needed for TaskContext's declared host write. Only edit and
+        // statistics tasks call this helper; descriptors intentionally do not
+        // expose their bound resource IDs.
         match self.kind {
-            ComputeKind::Edits => self
-                .edit_buffer
-                .expect("edit task always carries its upload buffer"),
-            ComputeKind::Matter(_) => unreachable!("matter tasks do not upload edits"),
+            ComputeKind::Edits | ComputeKind::Statistics => self
+                .host_buffer
+                .expect("host-writing task always carries its mapped buffer"),
+            ComputeKind::Matter(_) => unreachable!("matter tasks do not map host buffers"),
         }
     }
 }
@@ -518,13 +718,15 @@ mod tests {
     use sand_shared::MaterialId;
 
     #[test]
-    fn gpu_matches_scalar_phase_three_scenarios() {
+    fn gpu_matches_independent_scalar_exit_scenarios() {
         if std::env::var_os("SAND_GPU_TESTS").is_none() {
             eprintln!("skipping Vulkan integration test; set SAND_GPU_TESTS=1 to run it");
             return;
         }
 
         rejects_unsafe_context_and_dispatch_configs();
+        counters_cover_every_slot_and_reset();
+        gpu_preserves_full_cell_payloads();
 
         for (name, width, height, cells, ticks) in scenarios() {
             let context = GpuContext::headless(super::super::GpuContextConfig {
@@ -563,13 +765,26 @@ mod tests {
                 gpu.step(if tick == 0 { &initial } else { &no_edits })
                     .expect("GPU tick");
                 cpu.tick(tick, 17);
+                if name.starts_with("phase4 ") {
+                    assert_eq!(
+                        gpu.readback_for_test().expect("per-tick readback"),
+                        cpu.cells(),
+                        "per-tick differential mismatch for {name} at tick {tick}",
+                    );
+                }
             }
             assert_eq!(
                 gpu.readback_for_test().expect("readback"),
                 cpu.cells(),
                 "{name}"
             );
+            assert_counters(
+                name,
+                gpu.debug_counters().expect("debug counters"),
+                cpu.cells(),
+            );
             assert_conserved(name, &cells, cpu.cells());
+            assert_phase_four_semantics(name, width, height, cpu.cells());
         }
     }
 
@@ -619,6 +834,121 @@ mod tests {
         }
     }
 
+    fn counters_cover_every_slot_and_reset() {
+        let context = GpuContext::headless(super::super::GpuContextConfig {
+            validation: true,
+            ..Default::default()
+        })
+        .expect("counter GPU context");
+        let config = SimulationConfig {
+            width: 15,
+            height: 1,
+            seed: 1,
+        };
+        let mut simulation = GpuSimulation::new(&context, config).expect("counter simulation");
+        let mut every_slot = Vec::new();
+        for material_id in 0..sand_shared::MATERIAL_ID_COUNT as u32 {
+            every_slot.push(Cell {
+                material_id,
+                flags_lifetime: material_id.wrapping_mul(17),
+                temperature: f32::from_bits(0x3f80_0000 + material_id),
+                aux: material_id.wrapping_mul(31),
+            });
+        }
+        every_slot.push(Cell {
+            material_id: u32::MAX,
+            flags_lifetime: 7,
+            temperature: -3.5,
+            aux: 11,
+        });
+        simulation
+            .overwrite_cells_for_test(&every_slot)
+            .expect("inject every counter slot");
+        simulation
+            .step(&EditBatch::default())
+            .expect("count every slot");
+        let counters = simulation.debug_counters().expect("all counters");
+        assert_eq!(
+            counters.material_counts,
+            [1; sand_shared::MATERIAL_ID_COUNT]
+        );
+        assert_eq!(counters.invalid_count, 1);
+
+        let all_empty = vec![Cell::with_material(MaterialId::Empty); 15];
+        simulation
+            .overwrite_cells_for_test(&all_empty)
+            .expect("replace counter population");
+        simulation
+            .step(&EditBatch::default())
+            .expect("recount replacement");
+        let reset = simulation.debug_counters().expect("reset counters");
+        assert_eq!(reset.material_count(MaterialId::Empty), 15);
+        assert!(reset.material_counts[1..].iter().all(|&count| count == 0));
+        assert_eq!(reset.invalid_count, 0);
+    }
+
+    fn gpu_preserves_full_cell_payloads() {
+        let context = GpuContext::headless(super::super::GpuContextConfig {
+            validation: true,
+            ..Default::default()
+        })
+        .expect("payload GPU context");
+        let config = SimulationConfig {
+            width: 4,
+            height: 4,
+            seed: 0x5eed_0004,
+        };
+        let mut simulation = GpuSimulation::new(&context, config).expect("payload simulation");
+        let materials = [
+            MaterialId::Sand,
+            MaterialId::Water,
+            MaterialId::Oil,
+            MaterialId::Smoke,
+            MaterialId::Empty,
+            MaterialId::Stone,
+            MaterialId::Metal,
+            MaterialId::Wall,
+        ];
+        let cells: Vec<_> = (0..16)
+            .map(|index| Cell {
+                material_id: materials[index % materials.len()] as u32,
+                flags_lifetime: 0x1000_0000 | index as u32,
+                temperature: f32::from_bits(0x3f00_0000 + index as u32),
+                aux: 0xa500_0000 | index as u32,
+            })
+            .collect();
+        let mut oracle = World::new(4, 4).unwrap();
+        for (index, &cell) in cells.iter().enumerate() {
+            assert!(oracle.set(index as u32 % 4, index as u32 / 4, cell));
+        }
+        simulation
+            .overwrite_cells_for_test(&cells)
+            .expect("inject payload cells");
+        simulation
+            .step(&EditBatch::default())
+            .expect("payload tick");
+        oracle.tick(0, config.seed);
+        let gpu = simulation.readback_for_test().expect("payload readback");
+        assert_eq!(gpu, oracle.cells());
+        let mut before: Vec<_> = cells.iter().map(cell_bits).collect();
+        let mut after: Vec<_> = gpu.iter().map(cell_bits).collect();
+        before.sort_unstable();
+        after.sort_unstable();
+        assert_eq!(
+            after, before,
+            "matter dispatch must swap complete Cell payloads"
+        );
+    }
+
+    fn cell_bits(cell: &Cell) -> (u32, u32, u32, u32) {
+        (
+            cell.material_id,
+            cell.flags_lifetime,
+            cell.temperature.to_bits(),
+            cell.aux,
+        )
+    }
+
     fn scenarios() -> Vec<(&'static str, u32, u32, Vec<MaterialId>, u32)> {
         let mut hourglass = vec![MaterialId::Empty; 8 * 8];
         for x in 1..7 {
@@ -646,17 +976,70 @@ mod tests {
         odd[4] = MaterialId::Sand;
         odd[30..35].fill(MaterialId::Wall);
 
+        let mut settling = vec![MaterialId::Empty; 11 * 12];
+        settling[11 * 11..12 * 11].fill(MaterialId::Stone);
+        for y in 7..11 {
+            settling[y * 11 + 3] = MaterialId::Metal;
+            settling[y * 11 + 7] = MaterialId::Metal;
+        }
+        for y in 0..3 {
+            settling[y * 11 + 2..y * 11 + 9].fill(MaterialId::Sand);
+        }
+
+        let mut layering = vec![MaterialId::Empty; 4 * 10];
+        for y in 0..10 {
+            layering[y * 4] = MaterialId::Wall;
+            layering[y * 4 + 3] = MaterialId::Metal;
+        }
+        layering[9 * 4..10 * 4].fill(MaterialId::Stone);
+        layering[6 * 4 + 1..6 * 4 + 3].fill(MaterialId::Sand);
+        layering[7 * 4 + 1..7 * 4 + 3].fill(MaterialId::Water);
+        layering[8 * 4 + 1..8 * 4 + 3].fill(MaterialId::Oil);
+
+        let mut basin = vec![MaterialId::Empty; 11 * 10];
+        for y in 2..10 {
+            basin[y * 11 + 1] = MaterialId::Stone;
+            basin[y * 11 + 9] = MaterialId::Stone;
+        }
+        basin[9 * 11 + 1..9 * 11 + 10].fill(MaterialId::Stone);
+        for y in 2..9 {
+            basin[y * 11 + 4..y * 11 + 7].fill(MaterialId::Water);
+        }
+
+        let mut gas_rise = vec![MaterialId::Empty; 9 * 9];
+        gas_rise[0..9].fill(MaterialId::Metal);
+        for y in 0..9 {
+            gas_rise[y * 9] = MaterialId::Wall;
+            gas_rise[y * 9 + 8] = MaterialId::Wall;
+        }
+        gas_rise[4 * 9 + 1..4 * 9 + 8].fill(MaterialId::Water);
+        gas_rise[5 * 9 + 1..5 * 9 + 8].fill(MaterialId::Water);
+        gas_rise[7 * 9 + 2..7 * 9 + 7].fill(MaterialId::Smoke);
+
         vec![
             ("hourglass", 8, 8, hourglass, 8),
             ("competing grains", 4, 5, competing, 5),
             ("boundaries", 6, 4, boundary, 5),
             ("odd dimensions", 5, 7, odd, 6),
             ("tiny", 1, 1, vec![MaterialId::Sand], 2),
+            ("phase4 settling", 11, 12, settling, 64),
+            ("phase4 layering", 4, 10, layering, 64),
+            ("phase4 basin", 11, 10, basin, 96),
+            ("phase4 gas rise", 9, 9, gas_rise, 64),
         ]
     }
 
     fn assert_conserved(name: &str, before: &[MaterialId], after: &[Cell]) {
-        for material in [MaterialId::Empty, MaterialId::Wall, MaterialId::Sand] {
+        for material in [
+            MaterialId::Empty,
+            MaterialId::Wall,
+            MaterialId::Sand,
+            MaterialId::Stone,
+            MaterialId::Metal,
+            MaterialId::Water,
+            MaterialId::Oil,
+            MaterialId::Smoke,
+        ] {
             assert_eq!(
                 before.iter().filter(|&&value| value == material).count(),
                 after
@@ -666,5 +1049,78 @@ mod tests {
                 "material conservation failed for {name} and {material:?}",
             );
         }
+        for (index, (&initial, current)) in before.iter().zip(after).enumerate() {
+            if matches!(
+                initial,
+                MaterialId::Wall | MaterialId::Stone | MaterialId::Metal
+            ) {
+                assert_eq!(
+                    current.material(),
+                    Some(initial),
+                    "immovable solid changed at index {index} in {name}",
+                );
+            }
+        }
+    }
+
+    fn assert_phase_four_semantics(name: &str, width: u32, height: u32, cells: &[Cell]) {
+        let at = |x: u32, y: u32| cells[(y * width + x) as usize].material();
+        match name {
+            "phase4 settling" => {
+                for y in 0..height - 1 {
+                    for x in 0..width {
+                        if at(x, y) != Some(MaterialId::Sand) {
+                            continue;
+                        }
+                        let mut open_below = at(x, y + 1) == Some(MaterialId::Empty);
+                        if x > 0 {
+                            open_below |= at(x - 1, y + 1) == Some(MaterialId::Empty);
+                        }
+                        if x + 1 < width {
+                            open_below |= at(x + 1, y + 1) == Some(MaterialId::Empty);
+                        }
+                        assert!(!open_below, "unsettled sand at ({x}, {y})");
+                    }
+                }
+            }
+            "phase4 layering" => {
+                assert!((1..=2).all(|x| at(x, 6) == Some(MaterialId::Oil)));
+                assert!((1..=2).all(|x| at(x, 7) == Some(MaterialId::Water)));
+                assert!((1..=2).all(|x| at(x, 8) == Some(MaterialId::Sand)));
+            }
+            "phase4 basin" => assert_eq!(
+                (6..=8)
+                    .flat_map(|y| (2..=8).map(move |x| (x, y)))
+                    .filter(|&(x, y)| at(x, y) == Some(MaterialId::Water))
+                    .count(),
+                21,
+                "water must fill the basin's lowest 7x3 rectangle",
+            ),
+            "phase4 gas rise" => assert_eq!(
+                (1..width - 1)
+                    .filter(|&x| at(x, 1) == Some(MaterialId::Smoke))
+                    .count(),
+                5,
+                "smoke must cross water and collect beneath the ceiling",
+            ),
+            _ => {}
+        }
+    }
+
+    fn assert_counters(name: &str, counters: DebugCounters, cells: &[Cell]) {
+        let mut expected = [0u32; sand_shared::MATERIAL_ID_COUNT];
+        let mut invalid = 0;
+        for cell in cells {
+            if let Some(slot) = expected.get_mut(cell.material_id as usize) {
+                *slot += 1;
+            } else {
+                invalid += 1;
+            }
+        }
+        assert_eq!(
+            counters.material_counts, expected,
+            "counter mismatch: {name}"
+        );
+        assert_eq!(counters.invalid_count, invalid, "invalid counter: {name}");
     }
 }

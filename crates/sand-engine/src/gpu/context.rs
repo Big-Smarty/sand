@@ -5,7 +5,10 @@
 //! place prevents independent subsystems from creating competing
 //! synchronization state for the same buffers and images.
 
-use std::{num::NonZeroU32, sync::Arc};
+use std::{
+    num::NonZeroU32,
+    sync::{Arc, Mutex},
+};
 
 use raw_window_handle::HasDisplayHandle;
 use thiserror::Error;
@@ -97,6 +100,7 @@ pub struct GpuContext {
     queue: Arc<Queue>,
     resources: Arc<Resources>,
     flight: Id<Flight>,
+    execution_gate: Arc<Mutex<()>>,
 }
 
 impl GpuContext {
@@ -256,6 +260,7 @@ impl GpuContext {
             queue,
             resources,
             flight,
+            execution_gate: Arc::new(Mutex::new(())),
         })
     }
 
@@ -282,5 +287,9 @@ impl GpuContext {
     /// Returns the flight used for frame pacing and deferred destruction.
     pub fn flight(&self) -> Id<Flight> {
         self.flight
+    }
+
+    pub(crate) fn execution_gate(&self) -> &Arc<Mutex<()>> {
+        &self.execution_gate
     }
 }

@@ -31,9 +31,18 @@ Last reviewed: 2026-07-11
 
 - [x] Begin Phase 4 only after the Phase 3 exit gate is recorded and `ROADMAP.md` is checked.
 - [x] Expand the detailed Phase 4 design and acceptance scenarios before implementation.
-- [ ] Add shared material metadata for Stone, Metal, Water, Oil, and Smoke.
-- [ ] Implement generic solid, powder, liquid, and gas behavior and differential scenarios.
-- [ ] Replace the presentation test color with direct authoritative-cell rendering and debug counters.
+- [x] Add shared material metadata for Stone, Metal, Water, Oil, and Smoke.
+- [x] Implement generic solid, powder, liquid, and gas behavior and differential scenarios.
+- [x] Replace the presentation test color with direct authoritative-cell rendering and debug counters.
+
+## Phase 5 — Interactive sandbox and persistence
+
+- [ ] Begin Phase 5 only after the Phase 4 exit gate is recorded and `ROADMAP.md` is checked.
+- [ ] Expand the detailed Phase 5 architecture, formats, and acceptance tests before implementation.
+- [ ] Integrate egui/egui-winit input and an in-tree TaskGraph overlay renderer.
+- [ ] Add palette/tools, camera, pause/step, inspector, and screenshots.
+- [ ] Add versioned save/load with strict corrupt/unsupported-data rejection.
+- [ ] Pass high-DPI, input-routing, UI, screenshot, round-trip, and corrupt-save tests.
 
 ## Maintenance
 

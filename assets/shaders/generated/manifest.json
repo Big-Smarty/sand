@@ -6,6 +6,11 @@
   },
   {
     "source_path": "../../assets/shaders/generated/sand_shaders.spv",
+    "entry_point": "count_materials",
+    "wgsl_entry_point": "count_materials"
+  },
+  {
+    "source_path": "../../assets/shaders/generated/sand_shaders.spv",
     "entry_point": "fullscreen_vertex",
     "wgsl_entry_point": "fullscreen_vertex"
   },
@@ -16,8 +21,8 @@
   },
   {
     "source_path": "../../assets/shaders/generated/sand_shaders.spv",
-    "entry_point": "presentation_test_fragment",
-    "wgsl_entry_point": "presentation_test_fragment"
+    "entry_point": "present_cells_fragment",
+    "wgsl_entry_point": "present_cells_fragment"
   },
   {
     "source_path": "../../assets/shaders/generated/sand_shaders.spv",

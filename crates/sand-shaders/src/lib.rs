@@ -6,12 +6,19 @@
 use sand_shared::SimPushConstants;
 
 #[cfg(target_arch = "spirv")]
-use sand_shared::{Cell, EditCell, MaterialId, counter_random, update_sand_block};
+use sand_shared::{
+    Cell, EditCell, MATERIAL_ID_COUNT, MaterialId, counter_random, material_metadata_or_inert,
+    update_matter_block,
+};
 
 #[cfg(target_arch = "spirv")]
-use spirv_std::glam::{UVec3, Vec4, vec4};
-#[cfg(target_arch = "spirv")]
 use spirv_std::spirv;
+#[cfg(target_arch = "spirv")]
+use spirv_std::{
+    arch::atomic_i_add,
+    glam::{UVec3, Vec2, Vec4, vec2, vec4},
+    memory::{Scope, Semantics},
+};
 
 /// Minimal host-side probe signature used by workspace checks.
 #[cfg(not(target_arch = "spirv"))]
@@ -96,7 +103,7 @@ pub fn matter_partition(
         constants.partition,
         constants.seed,
     );
-    let updated = update_sand_block(block, random);
+    let updated = update_matter_block(block, random);
     cells[indices[0] as usize] = updated[0];
     cells[indices[1] as usize] = updated[1];
     cells[indices[2] as usize] = updated[2];
@@ -113,21 +120,87 @@ pub fn matter_partition(
 pub fn fullscreen_vertex(
     #[spirv(vertex_index)] vertex_index: u32,
     #[spirv(position)] position: &mut Vec4,
+    #[spirv(location = 0)] uv: &mut Vec2,
 ) {
     let positions = [
         vec4(-1.0, -1.0, 0.0, 1.0),
         vec4(3.0, -1.0, 0.0, 1.0),
         vec4(-1.0, 3.0, 0.0, 1.0),
     ];
+    let uvs = [vec2(0.0, 0.0), vec2(2.0, 0.0), vec2(0.0, 2.0)];
     *position = positions[(vertex_index % 3) as usize];
+    *uv = uvs[(vertex_index % 3) as usize];
 }
 
-/// Emits the Phase 2 presentation-test color.
-///
-/// This constant output proves the graphics and swapchain lifecycle. Phase 4
-/// replaces it with direct visualization of the GPU-owned simulation state.
+/// Directly renders the authoritative cell grid with the shared material palette.
 #[cfg(target_arch = "spirv")]
 #[spirv(fragment)]
-pub fn presentation_test_fragment(output: &mut Vec4) {
-    *output = vec4(0.035, 0.20, 0.11, 1.0);
+pub fn present_cells_fragment(
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 0)] cells: &[Cell],
+    #[spirv(push_constant)] constants: &SimPushConstants,
+    #[spirv(location = 0)] uv: Vec2,
+    output: &mut Vec4,
+) {
+    if constants.width == 0 || constants.height == 0 {
+        *output = packed_rgba_to_vec4(0xffff_00ff);
+        return;
+    }
+    let x = ((uv.x * constants.width as f32) as u32).min(constants.width - 1);
+    let y = ((uv.y * constants.height as f32) as u32).min(constants.height - 1);
+    let index = y * constants.width + x;
+    let color = if (index as usize) < cells.len() {
+        material_metadata_or_inert(cells[index as usize].material_id).color_rgba8
+    } else {
+        0xffff_00ff
+    };
+    *output = packed_rgba_to_vec4(color);
+}
+
+/// Counts stable material IDs and invalid cells after the matter passes.
+#[cfg(target_arch = "spirv")]
+#[spirv(compute(threads(64)))]
+pub fn count_materials(
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 0)] cells: &[Cell],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 1)] counters: &mut [u32],
+    #[spirv(push_constant)] constants: &SimPushConstants,
+    #[spirv(global_invocation_id)] id: UVec3,
+) {
+    let index = id.x as usize;
+    if index >= cells.len() || index >= (constants.width * constants.height) as usize {
+        return;
+    }
+    let material = cells[index].material_id as usize;
+    let slot = if material < MATERIAL_ID_COUNT {
+        material
+    } else {
+        MATERIAL_ID_COUNT
+    };
+    if slot >= counters.len() {
+        return;
+    }
+    // SAFETY: each slot is in the declared storage buffer, QueueFamily scope
+    // covers every invocation submitted on the simulation's sole queue, and
+    // acquire-release uniform-memory semantics satisfy the Vulkan memory model;
+    // only the commutative final count is observed after graph completion.
+    unsafe {
+        atomic_i_add::<
+            u32,
+            { Scope::QueueFamily as u32 },
+            {
+                Semantics::ACQUIRE_RELEASE
+                    .union(Semantics::UNIFORM_MEMORY)
+                    .bits()
+            },
+        >(&mut counters[slot], 1)
+    };
+}
+
+#[cfg(target_arch = "spirv")]
+fn packed_rgba_to_vec4(color: u32) -> Vec4 {
+    vec4(
+        (color & 0xff) as f32 / 255.0,
+        ((color >> 8) & 0xff) as f32 / 255.0,
+        ((color >> 16) & 0xff) as f32 / 255.0,
+        ((color >> 24) & 0xff) as f32 / 255.0,
+    )
 }

@@ -4,7 +4,7 @@ GPU-first 2D falling-sand sandbox inspired by Powder Toy. The authoritative cell
 
 ## Current status
 
-Pre-alpha with roadmap Phases 1–3 complete: the project has a validated rust-gpu compute path, a validation-clean Vulkano TaskGraph fullscreen presentation lifecycle, and an authoritative GPU Empty/Wall/Sand cellular automaton. Generic materials and direct cell presentation begin in Phase 4. See [STATUS.md](STATUS.md), [TODO.md](TODO.md), [ROADMAP.md](ROADMAP.md), [RESEARCH.md](RESEARCH.md), and [VULKANO_TASKGRAPH_GAMEPLAN.md](VULKANO_TASKGRAPH_GAMEPLAN.md).
+Pre-alpha with roadmap Phases 1–4 complete: the project has an authoritative GPU solid/powder/liquid/gas simulation, direct cell presentation, exact debug counters, and validation-clean Vulkano TaskGraph lifecycle. Interactive tools, UI, and persistence begin in Phase 5. See [STATUS.md](STATUS.md), [TODO.md](TODO.md), [ROADMAP.md](ROADMAP.md), [RESEARCH.md](RESEARCH.md), and [VULKANO_TASKGRAPH_GAMEPLAN.md](VULKANO_TASKGRAPH_GAMEPLAN.md).
 
 ## Build prerequisites
 

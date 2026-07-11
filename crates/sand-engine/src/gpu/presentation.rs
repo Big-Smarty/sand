@@ -3,17 +3,26 @@
 //! This module is the audited boundary for the unsafe TaskGraph compile,
 //! execute, and draw contracts used by the Phase 2 fullscreen renderer.
 
-use std::{any::Any, slice, sync::Arc};
+use std::{
+    any::Any,
+    slice,
+    sync::{Arc, Mutex},
+};
 
 use raw_window_handle::{HasDisplayHandle, HasWindowHandle};
 use thiserror::Error;
 use vulkano::{
     Validated, VulkanError,
+    descriptor_set::{
+        DescriptorBufferInfo, DescriptorSet, WriteDescriptorSet,
+        allocator::StandardDescriptorSetAllocator,
+    },
     device::Device,
     format::Format,
     image::ImageUsage,
     pipeline::{
-        DynamicState, GraphicsPipeline, PipelineLayout, PipelineShaderStageCreateInfo,
+        DynamicState, GraphicsPipeline, Pipeline, PipelineBindPoint, PipelineLayout,
+        PipelineShaderStageCreateInfo,
         graphics::{
             GraphicsPipelineCreateInfo,
             color_blend::{ColorBlendAttachmentState, ColorBlendState},
@@ -35,7 +44,7 @@ use vulkano_taskgraph::{
     resource_map,
 };
 
-use super::{GpuContext, load_shader_module};
+use super::{GpuContext, GpuSimulation, load_shader_module};
 
 /// A failure while creating, resizing, or executing presentation resources.
 #[derive(Debug, Error)]
@@ -66,6 +75,9 @@ pub enum PresentationError {
     /// TaskGraph compilation failed.
     #[error("could not compile presentation task graph: {0}")]
     GraphCompile(String),
+    /// The simulation was created from a different GPU context.
+    #[error("simulation and presentation must share the same GPU context and flight")]
+    MismatchedSimulationContext,
     /// The compiled graph did not expose the expected render subpass.
     #[error("compiled presentation graph did not expose its render subpass")]
     MissingSubpass,
@@ -102,6 +114,7 @@ pub struct Presentation {
     device: Arc<Device>,
     resources: Arc<Resources>,
     flight: Id<Flight>,
+    execution_gate: Arc<Mutex<()>>,
     surface: Arc<Surface>,
     swapchain: Option<Id<Swapchain>>,
     format: Format,
@@ -114,6 +127,7 @@ pub struct Presentation {
 
 struct PresentationWorld {
     viewport: Viewport,
+    constants: sand_shared::SimPushConstants,
 }
 
 enum RecreateOutcome {
@@ -129,6 +143,7 @@ impl Presentation {
     /// display used to construct [`GpuContext::for_display`].
     pub fn from_window<W>(
         context: &GpuContext,
+        simulation: &GpuSimulation,
         window: &Arc<W>,
         requested_extent: [u32; 2],
     ) -> Result<Self, PresentationError>
@@ -137,14 +152,22 @@ impl Presentation {
     {
         let surface = Surface::try_from_window(context.instance(), window)
             .map_err(|error| PresentationError::Surface(error.to_string()))?;
-        Self::new(context, surface, requested_extent)
+        Self::new(context, simulation, surface, requested_extent)
     }
 
     fn new(
         context: &GpuContext,
+        simulation: &GpuSimulation,
         surface: Arc<Surface>,
         requested_extent: [u32; 2],
     ) -> Result<Self, PresentationError> {
+        let source = simulation.render_source();
+        if !Arc::ptr_eq(context.resources(), &source.resources)
+            || context.flight() != source.flight
+            || !Arc::ptr_eq(context.execution_gate(), &source.execution_gate)
+        {
+            return Err(PresentationError::MismatchedSimulationContext);
+        }
         let capabilities = context
             .device()
             .physical_device()
@@ -194,7 +217,8 @@ impl Presentation {
                 QueueFamilyType::Graphics,
                 FullscreenTask {
                     pipeline: None,
-                    swapchain: virtual_swapchain,
+                    descriptor_set: None,
+                    color_target: virtual_swapchain.current_image_id(),
                 },
             )
             .framebuffer(framebuffer)
@@ -207,6 +231,7 @@ impl Presentation {
                     ..Default::default()
                 },
             )
+            .buffer_access(source.cells, AccessTypes::FRAGMENT_SHADER_STORAGE_READ)
             .build();
 
         // SAFETY: the graph has one graphics node and one color-attachment
@@ -234,12 +259,33 @@ impl Presentation {
             .task_mut()
             .downcast_mut::<FullscreenTask>()
             .ok_or(PresentationError::MissingSubpass)?;
-        task.pipeline = Some(create_pipeline(context, &subpass)?);
+        let pipeline = create_pipeline(context, &subpass)?;
+        let allocator = Arc::new(StandardDescriptorSetAllocator::new(
+            context.device(),
+            &Default::default(),
+        ));
+        let physical_cells = context.resources().buffer(source.cells).buffer().clone();
+        let descriptor_set = DescriptorSet::new(
+            &allocator,
+            &pipeline.layout().set_layouts()[0],
+            &[WriteDescriptorSet::buffer(
+                0,
+                &DescriptorBufferInfo {
+                    buffer: Some(&physical_cells),
+                    ..Default::default()
+                },
+            )],
+            &[],
+        )
+        .map_err(|error| PresentationError::Pipeline(error.to_string()))?;
+        task.pipeline = Some(pipeline);
+        task.descriptor_set = Some(descriptor_set);
 
         Ok(Self {
             device: context.device().clone(),
             resources: context.resources().clone(),
             flight: context.flight(),
+            execution_gate: context.execution_gate().clone(),
             surface,
             swapchain,
             format,
@@ -252,6 +298,11 @@ impl Presentation {
                     extent: extent.unwrap_or([1, 1]).map(|value| value as f32),
                     min_depth: 0.0,
                     max_depth: 1.0,
+                },
+                constants: sand_shared::SimPushConstants {
+                    width: source.width,
+                    height: source.height,
+                    ..Default::default()
                 },
             },
             recreate_swapchain: swapchain.is_none(),
@@ -273,6 +324,8 @@ impl Presentation {
             return Ok(FrameOutcome::SkippedZeroExtent);
         }
 
+        let gate = self.execution_gate.clone();
+        let _execution = gate.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         self.resources
             .flight(self.flight)
             .wait(None)
@@ -316,6 +369,8 @@ impl Presentation {
 
     /// Waits for all submitted frames, used during graceful application exit.
     pub fn wait_idle(&self) -> Result<(), PresentationError> {
+        let gate = self.execution_gate.clone();
+        let _execution = gate.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         self.resources
             .wait_idle()
             .map_err(|error| PresentationError::FlightWait(error.to_string()))
@@ -460,9 +515,9 @@ fn create_pipeline(
         .entry_point("fullscreen_vertex")
         .ok_or_else(|| PresentationError::Shader("missing fullscreen_vertex entry point".into()))?;
     let fragment = module
-        .entry_point("presentation_test_fragment")
+        .entry_point("present_cells_fragment")
         .ok_or_else(|| {
-            PresentationError::Shader("missing presentation_test_fragment entry point".into())
+            PresentationError::Shader("missing present_cells_fragment entry point".into())
         })?;
     let stages = [
         PipelineShaderStageCreateInfo::new(&vertex),
@@ -495,14 +550,15 @@ fn create_pipeline(
 
 struct FullscreenTask {
     pipeline: Option<Arc<GraphicsPipeline>>,
-    swapchain: Id<Swapchain>,
+    descriptor_set: Option<Arc<DescriptorSet>>,
+    color_target: Id<vulkano::image::Image>,
 }
 
 impl Task for FullscreenTask {
     type World = PresentationWorld;
 
     fn clear_values(&self, values: &mut ClearValues<'_>, _world: &Self::World) {
-        values.set(self.swapchain.current_image_id(), [0.01, 0.02, 0.015, 1.0]);
+        values.set(self.color_target, [0.01, 0.02, 0.015, 1.0]);
     }
 
     unsafe fn execute(
@@ -521,6 +577,25 @@ impl Task for FullscreenTask {
         // SAFETY: the pipeline was created for this task node's subpass and all
         // state it requires before drawing is supplied in this method.
         unsafe { command_buffer.bind_pipeline_graphics(pipeline) };
+        // SAFETY: the shared 32-byte push constants match both shader stages'
+        // reflected range and contain the retained simulation dimensions.
+        unsafe { command_buffer.push_constants(pipeline.layout(), 0, &world.constants) };
+        let descriptor_set = self
+            .descriptor_set
+            .as_ref()
+            .expect("descriptor set is installed with the graphics pipeline");
+        // SAFETY: set 0 uses the pipeline's reflected layout, names the exact
+        // authoritative physical buffer declared by this node's fragment-read
+        // access, has a full-range descriptor, and uses no dynamic offsets.
+        unsafe {
+            command_buffer.as_raw().bind_descriptor_sets(
+                PipelineBindPoint::Graphics,
+                pipeline.layout(),
+                0,
+                &[descriptor_set.as_raw()],
+                &[],
+            )
+        };
         // SAFETY: the bound pipeline has no vertex inputs, uses triangle-list
         // assembly, and the rust-gpu vertex shader accepts indices 0 through 2.
         unsafe { command_buffer.draw(3, 1, 0, 0) };
@@ -530,7 +605,33 @@ impl Task for FullscreenTask {
 
 #[cfg(test)]
 mod tests {
-    use super::choose_extent;
+    use std::sync::Arc;
+
+    use sand_shared::{EditCell, MaterialId, SimPushConstants};
+    use vulkano::{
+        buffer::{BufferCreateInfo, BufferUsage},
+        descriptor_set::{
+            DescriptorBufferInfo, DescriptorSet, WriteDescriptorSet,
+            allocator::StandardDescriptorSetAllocator,
+        },
+        format::Format,
+        image::{ImageCreateInfo, ImageUsage},
+        memory::allocator::{AllocationCreateInfo, DeviceLayout, MemoryTypeFilter},
+        pipeline::Pipeline,
+    };
+    use vulkano_taskgraph::{
+        QueueFamilyType,
+        command_buffer::CopyImageToBufferInfo,
+        graph::{AttachmentInfo, CompileInfo, ResourceMap, TaskGraph},
+        resource::{AccessTypes, HostAccessType, ImageLayoutType},
+    };
+
+    use crate::{EditBatch, SimulationConfig};
+
+    use super::{
+        FullscreenTask, GpuContext, GpuSimulation, PresentationWorld, choose_extent,
+        create_pipeline,
+    };
 
     #[test]
     fn extent_uses_surface_fixed_size() {
@@ -554,5 +655,274 @@ mod tests {
             choose_extent(Some([0, 0]), [1, 1], [4096, 4096], [1, 1]),
             None
         );
+    }
+
+    #[test]
+    fn offscreen_fragment_reads_authoritative_cells() {
+        if std::env::var_os("SAND_GPU_TESTS").is_none() {
+            eprintln!("skipping Vulkan integration test; set SAND_GPU_TESTS=1 to run it");
+            return;
+        }
+        const WIDTH: u32 = 15;
+        const HEIGHT: u32 = 3;
+        let context = GpuContext::headless(super::super::GpuContextConfig {
+            validation: true,
+            ..Default::default()
+        })
+        .expect("GPU context");
+        let mut simulation = GpuSimulation::new(
+            &context,
+            SimulationConfig {
+                width: WIDTH,
+                height: HEIGHT,
+                seed: 0x5eed_0004,
+            },
+        )
+        .expect("simulation");
+        let mut materials = vec![MaterialId::Wall; (WIDTH * HEIGHT) as usize];
+        let stripe = [
+            MaterialId::Empty,
+            MaterialId::Wall,
+            MaterialId::Sand,
+            MaterialId::Stone,
+            MaterialId::Metal,
+            MaterialId::Water,
+            MaterialId::Oil,
+            MaterialId::Smoke,
+        ];
+        for (slot, material) in stripe.into_iter().enumerate() {
+            materials[WIDTH as usize + slot * 2] = material;
+        }
+        // A vertically asymmetric 2x2 corner catches row inversion in addition
+        // to the horizontal eight-material stripe.
+        materials[1] = MaterialId::Stone;
+        materials[WIDTH as usize + 1] = MaterialId::Metal;
+        simulation
+            .step(&EditBatch {
+                edits: materials
+                    .iter()
+                    .enumerate()
+                    .map(|(index, &material)| EditCell {
+                        index: index as u32,
+                        material_id: material as u32,
+                        sequence: index as u32,
+                        ..Default::default()
+                    })
+                    .collect(),
+            })
+            .expect("seed stripe");
+
+        let source = simulation.render_source();
+        let resources = context.resources();
+        let target = resources
+            .create_image(
+                &ImageCreateInfo {
+                    format: Format::R8G8B8A8_UNORM,
+                    extent: [WIDTH, HEIGHT, 1],
+                    usage: ImageUsage::COLOR_ATTACHMENT | ImageUsage::TRANSFER_SRC,
+                    ..Default::default()
+                },
+                &AllocationCreateInfo::default(),
+            )
+            .expect("offscreen image");
+        let readback = resources
+            .create_buffer(
+                &BufferCreateInfo {
+                    usage: BufferUsage::TRANSFER_DST,
+                    ..Default::default()
+                },
+                &AllocationCreateInfo {
+                    memory_type_filter: MemoryTypeFilter::PREFER_HOST
+                        | MemoryTypeFilter::HOST_RANDOM_ACCESS,
+                    ..Default::default()
+                },
+                DeviceLayout::new_unsized::<[u8]>((WIDTH * HEIGHT * 4) as u64).unwrap(),
+            )
+            .expect("pixel readback");
+
+        let mut task_graph = TaskGraph::new(resources);
+        let virtual_target = task_graph.add_image(&ImageCreateInfo {
+            format: Format::R8G8B8A8_UNORM,
+            extent: [WIDTH, HEIGHT, 1],
+            usage: ImageUsage::COLOR_ATTACHMENT | ImageUsage::TRANSFER_SRC,
+            ..Default::default()
+        });
+        let framebuffer = task_graph.add_framebuffer();
+        let render_node = task_graph
+            .create_task_node(
+                "offscreen cell presentation",
+                QueueFamilyType::Graphics,
+                FullscreenTask {
+                    pipeline: None,
+                    descriptor_set: None,
+                    color_target: virtual_target,
+                },
+            )
+            .framebuffer(framebuffer)
+            .color_attachment(
+                virtual_target,
+                AccessTypes::COLOR_ATTACHMENT_WRITE,
+                ImageLayoutType::Optimal,
+                &AttachmentInfo {
+                    clear: true,
+                    ..Default::default()
+                },
+            )
+            .buffer_access(source.cells, AccessTypes::FRAGMENT_SHADER_STORAGE_READ)
+            .build();
+        // SAFETY: the graph has one graphics node; its image write and cell
+        // fragment read are complete, compatible declarations on this context.
+        let mut graph = unsafe {
+            task_graph.compile(&CompileInfo {
+                queues: &[context.queue()],
+                present_queue: None,
+                flight_id: context.flight(),
+                ..Default::default()
+            })
+        }
+        .expect("offscreen graph");
+        let node = graph.task_node_mut(render_node).unwrap();
+        let subpass = node.subpass().unwrap().clone();
+        let pipeline = create_pipeline(&context, &subpass).expect("offscreen pipeline");
+        let allocator = Arc::new(StandardDescriptorSetAllocator::new(
+            context.device(),
+            &Default::default(),
+        ));
+        let physical_cells = resources.buffer(source.cells).buffer().clone();
+        let descriptor_set = DescriptorSet::new(
+            &allocator,
+            &pipeline.layout().set_layouts()[0],
+            &[WriteDescriptorSet::buffer(
+                0,
+                &DescriptorBufferInfo {
+                    buffer: Some(&physical_cells),
+                    ..Default::default()
+                },
+            )],
+            &[],
+        )
+        .expect("offscreen descriptor");
+        let task = node.task_mut().downcast_mut::<FullscreenTask>().unwrap();
+        task.pipeline = Some(pipeline);
+        task.descriptor_set = Some(descriptor_set);
+        let world = PresentationWorld {
+            viewport: vulkano::pipeline::graphics::viewport::Viewport {
+                offset: [0.0, 0.0],
+                extent: [WIDTH as f32, HEIGHT as f32],
+                min_depth: 0.0,
+                max_depth: 1.0,
+            },
+            constants: SimPushConstants {
+                width: WIDTH,
+                height: HEIGHT,
+                ..Default::default()
+            },
+        };
+
+        let pixels = execute_offscreen(&context, &graph, &world, virtual_target, target, readback);
+        let expected: Vec<u8> = materials
+            .iter()
+            .flat_map(|&material| hard_coded_color(material).to_le_bytes())
+            .collect();
+        assert_eq!(pixels, expected, "palette or row-major orientation drift");
+
+        simulation
+            .step(&EditBatch {
+                edits: vec![EditCell {
+                    index: WIDTH,
+                    material_id: MaterialId::Stone as u32,
+                    sequence: u32::MAX,
+                    ..Default::default()
+                }],
+            })
+            .expect("edit rendered cell");
+        let changed = execute_offscreen(&context, &graph, &world, virtual_target, target, readback);
+        assert_ne!(
+            &changed[(WIDTH * 4) as usize..][..4],
+            &pixels[(WIDTH * 4) as usize..][..4]
+        );
+        assert_eq!(
+            &changed[(WIDTH * 4) as usize..][..4],
+            &hard_coded_color(MaterialId::Stone).to_le_bytes(),
+        );
+    }
+
+    fn hard_coded_color(material: MaterialId) -> u32 {
+        match material {
+            MaterialId::Empty => 0xFF14_0F0C,
+            MaterialId::Wall => 0xFF5C_524C,
+            MaterialId::Sand => 0xFF5A_B1D2,
+            MaterialId::Stone => 0xFF70_6A64,
+            MaterialId::Metal => 0xFFB4_A591,
+            MaterialId::Water => 0xFFDC_732D,
+            MaterialId::Oil => 0xFF23_7DB9,
+            MaterialId::Smoke => 0xBE8C_827D,
+            _ => 0xFFFF_00FF,
+        }
+    }
+
+    fn execute_offscreen(
+        context: &GpuContext,
+        graph: &vulkano_taskgraph::graph::ExecutableTaskGraph<PresentationWorld>,
+        world: &PresentationWorld,
+        virtual_target: vulkano_taskgraph::Id<vulkano::image::Image>,
+        target: vulkano_taskgraph::Id<vulkano::image::Image>,
+        readback: vulkano_taskgraph::Id<vulkano::buffer::Buffer>,
+    ) -> Vec<u8> {
+        let resources = context.resources();
+        resources.flight(context.flight()).wait(None).unwrap();
+        let mut map = ResourceMap::new(graph).unwrap();
+        map.insert_image(virtual_target, target).unwrap();
+        // SAFETY: the oldest frame was waited, this test owns all resources,
+        // the physical mapping is exhaustive, and graph declarations are complete.
+        unsafe { graph.execute(map, world, || {}) }.unwrap();
+        resources.flight(context.flight()).wait_idle().unwrap();
+        // SAFETY: the rendered image is idle, both transfer accesses are
+        // declared, usages are compatible, and the buffer exactly fits it.
+        unsafe {
+            vulkano_taskgraph::execute(
+                context.queue(),
+                resources,
+                context.flight(),
+                |command_buffer, _task_context| {
+                    // SAFETY: source/destination are the exact declared IDs and
+                    // the default region covers this single-mip color image.
+                    command_buffer.copy_image_to_buffer(&CopyImageToBufferInfo {
+                        src_image: target,
+                        dst_buffer: readback,
+                        ..Default::default()
+                    });
+                    Ok(())
+                },
+                [],
+                [(readback, AccessTypes::COPY_TRANSFER_WRITE)],
+                [(
+                    target,
+                    AccessTypes::COPY_TRANSFER_READ,
+                    ImageLayoutType::Optimal,
+                )],
+            )
+        }
+        .unwrap();
+        resources.flight(context.flight()).wait_idle().unwrap();
+        let mut pixels = Vec::new();
+        // SAFETY: transfer completion is waited and the only mapped access is
+        // declared as a complete host read of the staging buffer.
+        unsafe {
+            vulkano_taskgraph::execute(
+                context.queue(),
+                resources,
+                context.flight(),
+                |_command_buffer, task_context| {
+                    pixels = task_context.read_buffer::<[u8]>(readback, ..).to_vec();
+                    Ok(())
+                },
+                [(readback, HostAccessType::Read)],
+                [],
+                [],
+            )
+        }
+        .unwrap();
+        pixels
     }
 }

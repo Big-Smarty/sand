@@ -1850,6 +1850,7 @@ dependencies = [
  "egui",
  "egui-winit",
  "sand-engine",
+ "sand-shared",
  "tracing",
  "tracing-subscriber",
  "winit",

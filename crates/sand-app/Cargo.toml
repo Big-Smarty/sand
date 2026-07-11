@@ -7,6 +7,7 @@ rust-version.workspace = true
 
 [dependencies]
 sand-engine = { path = "../sand-engine" }
+sand-shared = { path = "../sand-shared" }
 tracing.workspace = true
 tracing-subscriber.workspace = true
 winit = { version = "=0.30.13", features = ["rwh_06", "x11", "wayland", "wayland-dlopen", "wayland-csd-adwaita"] }

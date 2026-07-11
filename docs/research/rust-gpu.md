@@ -4,4 +4,6 @@ Primary pin: `0.10.0-alpha.1`, `cargo-gpu`, `nightly-2026-04-11`, with exact `sp
 
 Rust-GPU is early-stage. The shader crate avoids allocation, OS APIs, recursion, trait objects, and unsupported dependencies. GLSL fallback is an explicit per-entry-point exception, never an automatic silent substitution.
 
+Empirical 2026-07-11 observations on the pinned alpha: shader-reachable fixed-array `swap`/iteration and `Option<repr(C) aggregate>` destructuring fail lowering, so portable rules use straight-line indexing and total inert-fallback metadata. Queue-family-scope `u32` atomics with acquire-release uniform-memory semantics validate for Vulkan 1.2; device scope would require the optional Vulkan memory-model device-scope capability.
+
 Sources: [Rust-GPU](https://github.com/Rust-GPU/rust-gpu/tree/v0.10.0-alpha.1), [SpirvBuilder API](https://rust-gpu.github.io/rust-gpu/api/spirv_builder/), [writing shaders](https://rust-gpu.github.io/rust-gpu/book/writing-shader-crates.html).

@@ -2,7 +2,7 @@
 
 Add material metadata and generic solid/powder/liquid/gas behavior for Stone, Metal, Water, Oil, and Smoke. Add direct cell rendering and debug counters.
 
-Status: in progress (design frozen 2026-07-11).
+Status: complete (design frozen and exit gate passed 2026-07-11).
 
 ## Shared metadata ABI
 
@@ -50,3 +50,13 @@ All scenarios compare every GPU `Cell` against the independent scalar oracle aft
 Verification requires `just shaders`, `just check`, validation/synchronization-enabled GPU differential and counter tests, validation-enabled offscreen render readback, and a windowed resize/close run using live simulation cells.
 
 Exit gate: settling, layering, basin, and gas-rise scenarios pass.
+
+## Exit evidence
+
+- `SAND_GPU_TESTS=1 cargo test -p sand-engine --lib -- --test-threads=1 --nocapture` passed on AMD RADV with Khronos validation and synchronization validation. GPU cells matched the independently implemented scalar oracle after every tick.
+- Settling passed in an 11×12 Stone-floor/Metal-post fixture after 64 ticks with 21 Sand cells and no legal downward/diagonal vacancy. Layering passed in the 4×10 shaft after 64 ticks with exact Oil/Water/Sand bands. Basin fill passed in the 11×10 Stone U after 96 ticks with all 21 Water cells in the lowest 7×3 rectangle. Gas rise passed in the 9×9 Water chamber after 64 ticks with all five Smoke cells beneath the ceiling.
+- GPU property evidence used nonzero distinct flags/lifetime, floating-point temperature bits, and auxiliary payloads, matched the independent oracle, and preserved the sorted complete-Cell multiset. Solid coordinates and all eight Phase 4 material counts remained invariant.
+- The production statistics path counted one cell in every stable ID slot 0–13 plus one invalid ID, then reset the same buffer for a consecutive all-Empty population. Exact counts and invalid reset passed.
+- The validation-enabled production fragment pipeline rendered a hard-coded eight-material stripe and vertically asymmetric 2×2 orientation fixture to `R8G8B8A8_UNORM`; exact pixel readback passed, and a subsequent GPU edit changed the expected pixel on the next frame.
+- `just shaders` rebuilt six rust-gpu entry points and `spirv-val --target-env vulkan1.2` passed with locked SHA-256 `5d393f2751fdb3423f6548c165d5308ec85a24cf66968b0dcd77ce1e8ba5ccb4`. `just check` passed.
+- `RUST_LOG=info target/debug/sand-app` created the live 320×180 simulation/presentation path with validation enabled. The focused niri window was resized from 936×1134 to 700×600 through compositor actions and then closed through `CloseRequested`; the process exited 0 with no validation or synchronization output.

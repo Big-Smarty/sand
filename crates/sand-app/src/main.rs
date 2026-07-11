@@ -2,7 +2,9 @@
 
 use std::{error::Error, sync::Arc};
 
-use sand_engine::gpu::{GpuContext, GpuContextConfig, Presentation};
+use sand_engine::gpu::{GpuContext, GpuContextConfig, GpuSimulation, Presentation};
+use sand_engine::{EditBatch, SimulationConfig};
+use sand_shared::{EditCell, MaterialId};
 use winit::{
     application::ApplicationHandler,
     dpi::LogicalSize,
@@ -13,6 +15,7 @@ use winit::{
 
 struct App {
     gpu: GpuContext,
+    simulation: GpuSimulation,
     window: Option<Arc<Window>>,
     presentation: Option<Presentation>,
 }
@@ -20,8 +23,16 @@ struct App {
 impl App {
     fn new(event_loop: &EventLoop<()>) -> Result<Self, Box<dyn Error>> {
         let gpu = GpuContext::for_display(GpuContextConfig::default(), event_loop)?;
+        let config = SimulationConfig {
+            width: 320,
+            height: 180,
+            seed: 0x5eed_0004,
+        };
+        let mut simulation = GpuSimulation::new(&gpu, config)?;
+        simulation.step(&demo_scene(config))?;
         Ok(Self {
             gpu,
+            simulation,
             window: None,
             presentation: None,
         })
@@ -36,8 +47,12 @@ impl App {
             )?,
         );
         let size = window.inner_size();
-        let presentation =
-            Presentation::from_window(&self.gpu, &window, [size.width.max(1), size.height.max(1)])?;
+        let presentation = Presentation::from_window(
+            &self.gpu,
+            &self.simulation,
+            &window,
+            [size.width.max(1), size.height.max(1)],
+        )?;
         self.window = Some(window);
         self.presentation = Some(presentation);
         Ok(())
@@ -76,6 +91,11 @@ impl ApplicationHandler for App {
             }
             WindowEvent::RedrawRequested => {
                 let size = window.inner_size();
+                if let Err(error) = self.simulation.step(&EditBatch::default()) {
+                    tracing::error!(%error, "simulation failed");
+                    event_loop.exit();
+                    return;
+                }
                 let Some(presentation) = self.presentation.as_mut() else {
                     return;
                 };
@@ -103,6 +123,48 @@ impl ApplicationHandler for App {
             tracing::warn!(%error, "failed to wait for GPU during shutdown");
         }
     }
+}
+
+fn demo_scene(config: SimulationConfig) -> EditBatch {
+    let mut edits = Vec::new();
+    let mut sequence = 0;
+    let mut push = |x: u32, y: u32, material: MaterialId| {
+        edits.push(EditCell {
+            index: y * config.width + x,
+            material_id: material as u32,
+            sequence,
+            ..Default::default()
+        });
+        sequence += 1;
+    };
+    for x in 0..config.width {
+        push(x, config.height - 1, MaterialId::Wall);
+    }
+    for y in 70..config.height - 1 {
+        push(0, y, MaterialId::Stone);
+        push(config.width - 1, y, MaterialId::Stone);
+    }
+    for y in 10..55 {
+        for x in 45..95 {
+            push(x, y, MaterialId::Sand);
+        }
+    }
+    for y in 105..150 {
+        for x in 125..205 {
+            push(x, y, MaterialId::Water);
+        }
+    }
+    for y in 125..155 {
+        for x in 150..215 {
+            push(x, y, MaterialId::Oil);
+        }
+    }
+    for y in 135..165 {
+        for x in 235..285 {
+            push(x, y, MaterialId::Smoke);
+        }
+    }
+    EditBatch { edits }
 }
 
 fn main() -> Result<(), Box<dyn Error>> {
