@@ -2,6 +2,10 @@
 
 use sand_shared::{AirCell, Cell, MaterialId};
 
+mod activity;
+
+pub use activity::{ACTIVITY_TILE_SIZE, ActivityOrderError, ActivityPlan};
+
 const EMPTY: u32 = 0;
 const SOLID: u32 = 1;
 const POWDER: u32 = 2;
