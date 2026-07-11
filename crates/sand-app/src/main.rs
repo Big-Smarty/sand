@@ -645,11 +645,18 @@ impl ApplicationHandler for App {
     }
 
     fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
-        if let Some(presentation) = &self.presentation
+        // egui-winit's Wayland clipboard worker borrows winit's foreign
+        // `wl_display`. `run_app` consumes the event loop, so the worker must
+        // stop during `LoopExiting`, while that display is still alive, rather
+        // than later when `App` is dropped after `run_app` returns.
+        drop(self.egui_state.take());
+
+        if let Some(presentation) = self.presentation.take()
             && let Err(error) = presentation.wait_idle()
         {
             tracing::warn!(%error, "failed to wait for GPU during shutdown");
         }
+        self.window.take();
     }
 }
 

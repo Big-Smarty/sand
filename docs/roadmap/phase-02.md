@@ -12,6 +12,7 @@ Implemented evidence:
 - Rendering skips zero extents, defers resize and scale-factor recreation, recovers from `OutOfDate`, and waits the flight idle on shutdown.
 - Unit tests cover fixed and clamped swapchain extents. The real compute path passes with synchronization validation.
 - On 2026-07-10, the app presented continuously on AMD Radeon 760M/RADV under Wayland/niri with Vulkan validation enabled, survived a compositor resize, and exited through the compositor close request without validation output.
+- A 2026-07-11 close-path audit caught `egui_winit::State` outliving the `wl_display` borrowed by its `smithay-clipboard` worker after `run_app` consumed the event loop. The app now drops that state during `LoopExiting`, before waiting/dropping presentation and releasing the window; two independent Wayland/niri compositor-close runs exited 0 with no validation message or coredump.
 
 Exit gate: windowed/headless validation-clean presentation and graceful shutdown.
 
