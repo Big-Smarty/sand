@@ -27,6 +27,7 @@ use vulkano_taskgraph::{
     resource::{AccessTypes, HostAccessType},
 };
 
+use crate::persistence::{PersistenceError, Snapshot};
 use crate::{EditBatch, SimulationConfig};
 
 use super::GpuContext;
@@ -62,6 +63,17 @@ pub enum SimulationError {
     /// The graph could not be executed.
     #[error("could not execute simulation graph: {0}")]
     Execute(String),
+    /// Snapshot validation failed.
+    #[error(transparent)]
+    Persistence(#[from] PersistenceError),
+    /// A snapshot cannot replace a differently sized existing allocation.
+    #[error("snapshot extent {actual:?} does not match simulation extent {expected:?}")]
+    SnapshotExtent {
+        /// Existing simulation extent.
+        expected: [u32; 2],
+        /// Snapshot extent.
+        actual: [u32; 2],
+    },
 }
 
 #[derive(Debug)]
@@ -82,11 +94,10 @@ pub struct GpuSimulation {
     execution_gate: Arc<Mutex<()>>,
     cells: Id<Buffer>,
     counters: Id<Buffer>,
-    #[cfg(test)]
-    readback: Id<Buffer>,
-    #[cfg(test)]
-    test_upload: Id<Buffer>,
+    transfer_readback: Id<Buffer>,
+    transfer_upload: Id<Buffer>,
     graph: ExecutableTaskGraph<SimulationWorld>,
+    edit_graph: ExecutableTaskGraph<SimulationWorld>,
     world: SimulationWorld,
     cell_count: u32,
     tick: u32,
@@ -181,8 +192,7 @@ impl GpuSimulation {
                 DeviceLayout::new_sized::<DebugCounters>(),
             )
             .map_err(|error| SimulationError::Create(error.to_string()))?;
-        #[cfg(test)]
-        let readback = resources
+        let transfer_readback = resources
             .create_buffer(
                 &BufferCreateInfo {
                     usage: BufferUsage::TRANSFER_DST,
@@ -197,8 +207,7 @@ impl GpuSimulation {
                     .ok_or_else(|| SimulationError::Create("readback layout overflow".into()))?,
             )
             .map_err(|error| SimulationError::Create(error.to_string()))?;
-        #[cfg(test)]
-        let test_upload = resources
+        let transfer_upload = resources
             .create_buffer(
                 &BufferCreateInfo {
                     usage: BufferUsage::TRANSFER_SRC,
@@ -292,8 +301,8 @@ impl GpuSimulation {
                 "apply coalesced edits",
                 QueueFamilyType::Compute,
                 ComputeTask {
-                    pipeline: edit_pipeline,
-                    descriptor_set: edit_set,
+                    pipeline: edit_pipeline.clone(),
+                    descriptor_set: edit_set.clone(),
                     kind: ComputeKind::Edits,
                     host_buffer: Some(edits),
                 },
@@ -330,8 +339,8 @@ impl GpuSimulation {
                 "material statistics",
                 QueueFamilyType::Compute,
                 ComputeTask {
-                    pipeline: statistics_pipeline,
-                    descriptor_set: statistics_set,
+                    pipeline: statistics_pipeline.clone(),
+                    descriptor_set: statistics_set.clone(),
                     kind: ComputeKind::Statistics,
                     host_buffer: Some(counters),
                 },
@@ -362,6 +371,57 @@ impl GpuSimulation {
         }
         .map_err(|error| SimulationError::Create(format!("{error:?}")))?;
 
+        let mut edit_task_graph = TaskGraph::new(resources);
+        edit_task_graph.add_host_buffer_access(edits, HostAccessType::Write);
+        edit_task_graph.add_host_buffer_access(counters, HostAccessType::Write);
+        let edit_only_node = edit_task_graph
+            .create_task_node(
+                "apply paused edits",
+                QueueFamilyType::Compute,
+                ComputeTask {
+                    pipeline: edit_pipeline,
+                    descriptor_set: edit_set,
+                    kind: ComputeKind::Edits,
+                    host_buffer: Some(edits),
+                },
+            )
+            .buffer_access(cells, AccessTypes::COMPUTE_SHADER_STORAGE_WRITE)
+            .buffer_access(edits, AccessTypes::COMPUTE_SHADER_STORAGE_READ)
+            .build();
+        let edit_statistics_node = edit_task_graph
+            .create_task_node(
+                "paused edit statistics",
+                QueueFamilyType::Compute,
+                ComputeTask {
+                    pipeline: statistics_pipeline,
+                    descriptor_set: statistics_set,
+                    kind: ComputeKind::Statistics,
+                    host_buffer: Some(counters),
+                },
+            )
+            .buffer_access(cells, AccessTypes::COMPUTE_SHADER_STORAGE_READ)
+            .buffer_access(
+                counters,
+                AccessTypes::COMPUTE_SHADER_STORAGE_READ
+                    | AccessTypes::COMPUTE_SHADER_STORAGE_WRITE,
+            )
+            .build();
+        edit_task_graph
+            .add_edge(edit_only_node, edit_statistics_node)
+            .map_err(|error| SimulationError::Create(error.to_string()))?;
+        // SAFETY: both compute nodes use this context and Resources. The edge
+        // orders the edit grid write before statistics grid read, while each
+        // mapped host write is declared and flushed before its node dispatch.
+        let edit_graph = unsafe {
+            edit_task_graph.compile(&CompileInfo {
+                queues: &[context.queue()],
+                present_queue: None,
+                flight_id: context.flight(),
+                ..Default::default()
+            })
+        }
+        .map_err(|error| SimulationError::Create(format!("{error:?}")))?;
+
         let mut simulation = Self {
             resources: resources.clone(),
             queue: context.queue().clone(),
@@ -369,11 +429,10 @@ impl GpuSimulation {
             execution_gate: context.execution_gate().clone(),
             cells,
             counters,
-            #[cfg(test)]
-            readback,
-            #[cfg(test)]
-            test_upload,
+            transfer_readback,
+            transfer_upload,
             graph,
+            edit_graph,
             world: SimulationWorld {
                 constants: SimPushConstants {
                     width: config.width,
@@ -402,6 +461,23 @@ impl GpuSimulation {
         Ok(simulation)
     }
 
+    /// Creates a new authoritative allocation restored from a validated snapshot.
+    pub fn from_snapshot(
+        context: &GpuContext,
+        snapshot: &Snapshot,
+    ) -> Result<Self, SimulationError> {
+        let mut simulation = Self::new(
+            context,
+            SimulationConfig {
+                width: snapshot.width(),
+                height: snapshot.height(),
+                seed: snapshot.seed(),
+            },
+        )?;
+        simulation.restore_snapshot(snapshot)?;
+        Ok(simulation)
+    }
+
     /// Uploads a coalesced edit batch and executes all four ordered partitions.
     pub fn step(&mut self, edits: &EditBatch) -> Result<(), SimulationError> {
         let gate = self.execution_gate.clone();
@@ -424,6 +500,177 @@ impl GpuSimulation {
             .map_err(|error| SimulationError::Execute(error.to_string()))?;
         self.tick = self.tick.wrapping_add(1);
         Ok(())
+    }
+
+    /// Applies edits and refreshes statistics without running matter or advancing the tick.
+    pub fn apply_edits(&mut self, edits: &EditBatch) -> Result<(), SimulationError> {
+        let gate = self.execution_gate.clone();
+        let _execution = gate.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        self.resources
+            .flight(self.flight)
+            .wait(None)
+            .map_err(|error| SimulationError::FlightWait(error.to_string()))?;
+        let edits = edits.coalesced(self.cell_count);
+        self.world.constants.tick = self.tick;
+        self.world.constants.edit_count = edits.edits.len() as u32;
+        self.world.edits = edits.edits;
+        let resource_map = ResourceMap::new(&self.edit_graph)
+            .map_err(|error| SimulationError::Execute(error.to_string()))?;
+        // SAFETY: the shared execution gate excludes all other graphs, the
+        // oldest frame is waited, the physical map is exhaustive, descriptors
+        // match declared IDs, and edit -> statistics orders the grid hazard.
+        unsafe { self.edit_graph.execute(resource_map, &self.world, || {}) }
+            .map_err(|error| SimulationError::Execute(error.to_string()))
+    }
+
+    /// Captures a complete validated snapshot through an explicit staged transfer.
+    pub fn snapshot(&self) -> Result<Snapshot, SimulationError> {
+        let gate = self.execution_gate.clone();
+        let _execution = gate.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let cells = self.read_cells_locked()?;
+        Snapshot::new(
+            self.world.constants.width,
+            self.world.constants.height,
+            self.world.constants.seed,
+            self.tick,
+            cells,
+        )
+        .map_err(Into::into)
+    }
+
+    /// Restores a same-sized validated snapshot without advancing its tick.
+    pub fn restore_snapshot(&mut self, snapshot: &Snapshot) -> Result<(), SimulationError> {
+        let expected = [self.world.constants.width, self.world.constants.height];
+        let actual = [snapshot.width(), snapshot.height()];
+        if actual != expected {
+            return Err(SimulationError::SnapshotExtent { expected, actual });
+        }
+        let gate = self.execution_gate.clone();
+        let _execution = gate.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        self.resources
+            .flight(self.flight)
+            .wait_idle()
+            .map_err(|error| SimulationError::FlightWait(error.to_string()))?;
+        let cells = snapshot.cells();
+        let counters = counters_for_cells(cells);
+        // SAFETY: the gate and idle wait exclude all other grid/counter use.
+        // Both host writes and the complete transfer accesses are declared;
+        // staging and authoritative allocations have identical Cell layouts.
+        unsafe {
+            vulkano_taskgraph::execute(
+                &self.queue,
+                &self.resources,
+                self.flight,
+                |command_buffer, context| {
+                    let byte_len = std::mem::size_of_val(cells) as u64;
+                    context
+                        .write_buffer::<[Cell]>(self.transfer_upload, ..byte_len)
+                        .copy_from_slice(cells);
+                    *context.write_buffer::<DebugCounters>(self.counters, ..) = counters;
+                    // SAFETY: exact declared equal-sized source/destination IDs;
+                    // the default region copies the complete validated world.
+                    command_buffer.copy_buffer(
+                        &vulkano_taskgraph::command_buffer::CopyBufferInfo {
+                            src_buffer: self.transfer_upload,
+                            dst_buffer: self.cells,
+                            ..Default::default()
+                        },
+                    );
+                    Ok(())
+                },
+                [
+                    (self.transfer_upload, HostAccessType::Write),
+                    (self.counters, HostAccessType::Write),
+                ],
+                [
+                    (self.transfer_upload, AccessTypes::COPY_TRANSFER_READ),
+                    (self.cells, AccessTypes::COPY_TRANSFER_WRITE),
+                ],
+                [],
+            )
+        }
+        .map_err(|error| SimulationError::Execute(error.to_string()))?;
+        self.resources
+            .flight(self.flight)
+            .wait_idle()
+            .map_err(|error| SimulationError::FlightWait(error.to_string()))?;
+        self.world.constants.seed = snapshot.seed();
+        self.world.constants.edit_count = 0;
+        self.world.edits.clear();
+        self.tick = snapshot.tick();
+        Ok(())
+    }
+
+    /// Reads one cell through the explicit inspector staging path.
+    pub fn inspect_cell(&self, index: u32) -> Result<Option<Cell>, SimulationError> {
+        if index >= self.cell_count {
+            return Ok(None);
+        }
+        let gate = self.execution_gate.clone();
+        let _execution = gate.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        self.resources
+            .flight(self.flight)
+            .wait_idle()
+            .map_err(|error| SimulationError::FlightWait(error.to_string()))?;
+        let region = [vulkano_taskgraph::command_buffer::BufferCopy {
+            src_offset: index as u64 * size_of::<Cell>() as u64,
+            dst_offset: 0,
+            size: size_of::<Cell>() as u64,
+            ..Default::default()
+        }];
+        // SAFETY: the gate/idle wait exclude other access, the exact source and
+        // staging destination are declared, and the checked Cell-sized region
+        // lies wholly inside both allocations.
+        unsafe {
+            vulkano_taskgraph::execute(
+                &self.queue,
+                &self.resources,
+                self.flight,
+                |command_buffer, _context| {
+                    // SAFETY: region bounds and resource identities are proven above.
+                    command_buffer.copy_buffer(
+                        &vulkano_taskgraph::command_buffer::CopyBufferInfo {
+                            src_buffer: self.cells,
+                            dst_buffer: self.transfer_readback,
+                            regions: &region,
+                            ..Default::default()
+                        },
+                    );
+                    Ok(())
+                },
+                [],
+                [
+                    (self.cells, AccessTypes::COPY_TRANSFER_READ),
+                    (self.transfer_readback, AccessTypes::COPY_TRANSFER_WRITE),
+                ],
+                [],
+            )
+        }
+        .map_err(|error| SimulationError::Execute(error.to_string()))?;
+        self.resources
+            .flight(self.flight)
+            .wait_idle()
+            .map_err(|error| SimulationError::FlightWait(error.to_string()))?;
+        let mut cell = Cell::default();
+        // SAFETY: the copy is complete and this separately declared host read
+        // covers exactly the first staged Cell.
+        unsafe {
+            vulkano_taskgraph::execute(
+                &self.queue,
+                &self.resources,
+                self.flight,
+                |_command_buffer, context| {
+                    cell = *context
+                        .read_buffer::<Cell>(self.transfer_readback, ..size_of::<Cell>() as u64);
+                    Ok(())
+                },
+                [(self.transfer_readback, HostAccessType::Read)],
+                [],
+                [],
+            )
+        }
+        .map_err(|error| SimulationError::Execute(error.to_string()))?;
+        Ok(Some(cell))
     }
 
     /// Returns the number of completed simulation ticks.
@@ -475,6 +722,64 @@ impl GpuSimulation {
         }
     }
 
+    fn read_cells_locked(&self) -> Result<Vec<Cell>, SimulationError> {
+        self.resources
+            .flight(self.flight)
+            .wait_idle()
+            .map_err(|error| SimulationError::FlightWait(error.to_string()))?;
+        // SAFETY: the caller holds the shared execution gate and the flight is
+        // idle. Exact complete copy accesses and compatible usages are declared.
+        unsafe {
+            vulkano_taskgraph::execute(
+                &self.queue,
+                &self.resources,
+                self.flight,
+                |command_buffer, _context| {
+                    // SAFETY: the default region copies the equal-sized complete buffers.
+                    command_buffer.copy_buffer(
+                        &vulkano_taskgraph::command_buffer::CopyBufferInfo {
+                            src_buffer: self.cells,
+                            dst_buffer: self.transfer_readback,
+                            ..Default::default()
+                        },
+                    );
+                    Ok(())
+                },
+                [],
+                [
+                    (self.cells, AccessTypes::COPY_TRANSFER_READ),
+                    (self.transfer_readback, AccessTypes::COPY_TRANSFER_WRITE),
+                ],
+                [],
+            )
+        }
+        .map_err(|error| SimulationError::Execute(error.to_string()))?;
+        self.resources
+            .flight(self.flight)
+            .wait_idle()
+            .map_err(|error| SimulationError::FlightWait(error.to_string()))?;
+        let mut output = Vec::new();
+        // SAFETY: the staged transfer is complete and this complete host read is declared.
+        unsafe {
+            vulkano_taskgraph::execute(
+                &self.queue,
+                &self.resources,
+                self.flight,
+                |_command_buffer, context| {
+                    output = context
+                        .read_buffer::<[Cell]>(self.transfer_readback, ..)
+                        .to_vec();
+                    Ok(())
+                },
+                [(self.transfer_readback, HostAccessType::Read)],
+                [],
+                [],
+            )
+        }
+        .map_err(|error| SimulationError::Execute(error.to_string()))?;
+        Ok(output)
+    }
+
     #[cfg(test)]
     fn overwrite_cells_for_test(&self, cells: &[Cell]) -> Result<(), SimulationError> {
         use vulkano_taskgraph::command_buffer::CopyBufferInfo;
@@ -497,20 +802,20 @@ impl GpuSimulation {
                 |command_buffer, context| {
                     let byte_len = std::mem::size_of_val(cells) as u64;
                     context
-                        .write_buffer::<[Cell]>(self.test_upload, ..byte_len)
+                        .write_buffer::<[Cell]>(self.transfer_upload, ..byte_len)
                         .copy_from_slice(cells);
                     // SAFETY: source and destination are the exact declared
                     // equal-sized buffers; the default region copies all cells.
                     command_buffer.copy_buffer(&CopyBufferInfo {
-                        src_buffer: self.test_upload,
+                        src_buffer: self.transfer_upload,
                         dst_buffer: self.cells,
                         ..Default::default()
                     });
                     Ok(())
                 },
-                [(self.test_upload, HostAccessType::Write)],
+                [(self.transfer_upload, HostAccessType::Write)],
                 [
-                    (self.test_upload, AccessTypes::COPY_TRANSFER_READ),
+                    (self.transfer_upload, AccessTypes::COPY_TRANSFER_READ),
                     (self.cells, AccessTypes::COPY_TRANSFER_WRITE),
                 ],
                 [],
@@ -530,66 +835,9 @@ impl GpuSimulation {
     #[doc(hidden)]
     #[cfg(test)]
     pub fn readback_for_test(&self) -> Result<Vec<Cell>, SimulationError> {
-        use vulkano_taskgraph::command_buffer::CopyBufferInfo;
-
         let gate = self.execution_gate.clone();
         let _execution = gate.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        self.resources
-            .flight(self.flight)
-            .wait_idle()
-            .map_err(|error| SimulationError::FlightWait(error.to_string()))?;
-        let readback = self.readback;
-        // SAFETY: both buffers belong to this Resources collection, have the
-        // required transfer usages and identical Cell-sized layouts, the
-        // simulation flight is idle, and the complete copy accesses are declared.
-        unsafe {
-            vulkano_taskgraph::execute(
-                &self.queue,
-                &self.resources,
-                self.flight,
-                |command_buffer, _context| {
-                    // SAFETY: source and destination are the exact declared
-                    // buffers; default regions copy their equal complete sizes.
-                    command_buffer.copy_buffer(&CopyBufferInfo {
-                        src_buffer: self.cells,
-                        dst_buffer: readback,
-                        ..Default::default()
-                    });
-                    Ok(())
-                },
-                [],
-                [
-                    (self.cells, AccessTypes::COPY_TRANSFER_READ),
-                    (readback, AccessTypes::COPY_TRANSFER_WRITE),
-                ],
-                [],
-            )
-        }
-        .map_err(|error| SimulationError::Execute(error.to_string()))?;
-        self.resources
-            .flight(self.flight)
-            .wait_idle()
-            .map_err(|error| SimulationError::FlightWait(error.to_string()))?;
-
-        let mut output = Vec::new();
-        // SAFETY: the simulation flight is idle, this call is the sole access
-        // to the grid, and the complete mapped host read is declared here.
-        unsafe {
-            vulkano_taskgraph::execute(
-                &self.queue,
-                &self.resources,
-                self.flight,
-                |_command_buffer, context| {
-                    output = context.read_buffer::<[Cell]>(readback, ..).to_vec();
-                    Ok(())
-                },
-                [(readback, HostAccessType::Read)],
-                [],
-                [],
-            )
-        }
-        .map_err(|error| SimulationError::Execute(error.to_string()))?;
-        Ok(output)
+        self.read_cells_locked()
     }
 }
 
@@ -602,6 +850,18 @@ impl Drop for GpuSimulation {
         let _execution = gate.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         let _ = self.resources.flight(self.flight).wait_idle();
     }
+}
+
+fn counters_for_cells(cells: &[Cell]) -> DebugCounters {
+    let mut counters = DebugCounters::default();
+    for cell in cells {
+        if let Some(count) = counters.material_counts.get_mut(cell.material_id as usize) {
+            *count = count.saturating_add(1);
+        } else {
+            counters.invalid_count = counters.invalid_count.saturating_add(1);
+        }
+    }
+    counters
 }
 
 fn create_compute_pipeline(
@@ -727,6 +987,7 @@ mod tests {
         rejects_unsafe_context_and_dispatch_configs();
         counters_cover_every_slot_and_reset();
         gpu_preserves_full_cell_payloads();
+        snapshot_inspector_and_paused_edits_round_trip();
 
         for (name, width, height, cells, ticks) in scenarios() {
             let context = GpuContext::headless(super::super::GpuContextConfig {
@@ -938,6 +1199,49 @@ mod tests {
             after, before,
             "matter dispatch must swap complete Cell payloads"
         );
+    }
+
+    fn snapshot_inspector_and_paused_edits_round_trip() {
+        let context = GpuContext::headless(super::super::GpuContextConfig {
+            validation: true,
+            ..Default::default()
+        })
+        .expect("snapshot GPU context");
+        let config = SimulationConfig {
+            width: 4,
+            height: 4,
+            seed: 0x51a5_0005,
+        };
+        let mut simulation = GpuSimulation::new(&context, config).expect("snapshot simulation");
+        let paused_edit = EditBatch {
+            edits: vec![EditCell {
+                index: 1,
+                material_id: MaterialId::Sand as u32,
+                parameter: 0xfeed_beef,
+                sequence: 1,
+            }],
+        };
+        simulation.apply_edits(&paused_edit).expect("paused edit");
+        assert_eq!(simulation.tick_count(), 0);
+        let inspected = simulation.inspect_cell(1).expect("inspect").unwrap();
+        assert_eq!(inspected.material(), Some(MaterialId::Sand));
+        assert_eq!(inspected.aux, 0xfeed_beef);
+        assert_eq!(simulation.inspect_cell(16).expect("OOB inspect"), None);
+
+        let snapshot = simulation.snapshot().expect("snapshot");
+        assert_eq!(snapshot.tick(), 0);
+        simulation
+            .step(&EditBatch::default())
+            .expect("mutate after save");
+        assert_eq!(simulation.tick_count(), 1);
+        simulation.restore_snapshot(&snapshot).expect("restore");
+        assert_eq!(simulation.tick_count(), 0);
+        assert_eq!(simulation.readback_for_test().unwrap(), snapshot.cells());
+        assert_eq!(simulation.inspect_cell(1).unwrap(), Some(inspected));
+
+        let restored = GpuSimulation::from_snapshot(&context, &snapshot).expect("new restore");
+        assert_eq!(restored.tick_count(), snapshot.tick());
+        assert_eq!(restored.readback_for_test().unwrap(), snapshot.cells());
     }
 
     fn cell_bits(cell: &Cell) -> (u32, u32, u32, u32) {
