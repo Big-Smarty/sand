@@ -7,18 +7,20 @@ use sand_shared::SimPushConstants;
 
 #[cfg(target_arch = "spirv")]
 use sand_shared::{
-    AIR_NEIGHBOR_EAST, AIR_NEIGHBOR_NORTH, AIR_NEIGHBOR_SOUTH, AIR_NEIGHBOR_WEST,
-    AIR_OBSTRUCTION_BLOCKED, AIR_SCALE, AirCell, AirSourceAccumulator, Cell, EditCell,
+    ACTIVITY_INVALID_COORDINATE, AIR_NEIGHBOR_EAST, AIR_NEIGHBOR_NORTH, AIR_NEIGHBOR_SOUTH,
+    AIR_NEIGHBOR_WEST, AIR_OBSTRUCTION_BLOCKED, AIR_SCALE, ActivityDimensions, ActivityMask,
+    ActivitySeed, AirCell, AirSourceAccumulator, Cell, CompactTile, EditCell, IndirectDispatch,
     MATERIAL_ID_COUNT, MaterialId, OverlayPushConstants, OverlayVertex,
     PRESENTATION_BACKGROUND_RGBA8, PRESENTATION_OUTSIDE_GRID, PresentationPushConstants,
     THERMAL_EVENT_BURNOUT, THERMAL_EVENT_EXTINGUISHMENT, THERMAL_EVENT_IGNITION,
     THERMAL_EVENT_PHASE_TRANSITION, THERMAL_EVENT_REPAIRED_OR_CLAMPED, THERMAL_NEIGHBOR_EAST,
     THERMAL_NEIGHBOR_NORTH, THERMAL_NEIGHBOR_SOUTH, THERMAL_NEIGHBOR_WEST, accumulate_air_source,
-    air_extent, counter_random, couple_cell_to_ambient, default_cell_for_material_id,
-    evaluate_thermal_cell_at_pressure, presentation_cell_color, presentation_cell_index,
-    thermal_cell_is_burning, thermal_cell_is_cold, thermal_cell_is_hot, update_air_after_coupling,
-    update_air_pressure, update_air_sources, update_air_transport, update_air_velocity,
-    update_matter_block_with_air, update_thermal_pair,
+    activity_extent, activity_halo_mask, activity_heat_pair, activity_matter_origin,
+    activity_tile_seed, air_extent, counter_random, couple_cell_to_ambient,
+    default_cell_for_material_id, evaluate_thermal_cell_at_pressure, presentation_cell_color,
+    presentation_cell_index, thermal_cell_is_burning, thermal_cell_is_cold, thermal_cell_is_hot,
+    update_air_after_coupling, update_air_pressure, update_air_sources, update_air_transport,
+    update_air_velocity, update_matter_block_with_air, update_thermal_pair,
 };
 
 #[cfg(target_arch = "spirv")]
@@ -73,6 +75,269 @@ pub fn apply_edits(
     let mut cell = default_cell_for_material_id(edit.material_id);
     cell.aux = edit.parameter;
     cells[cell_index] = cell;
+}
+
+/// Classifies one 16x16 tile against every dense matter and heat primitive.
+///
+/// One global invocation owns one row-major tile and fully overwrites its base
+/// activity flag. The shared classifier compares complete Cell bits and uses
+/// canonical global origins, current-tick random domains, and canonical air A.
+#[cfg(target_arch = "spirv")]
+#[spirv(compute(threads(64)))]
+pub fn activity_probe(
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 0)] cells: &[Cell],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 1)] air: &[AirCell],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 2)] seeds: &mut [ActivitySeed],
+    #[spirv(push_constant)] constants: &SimPushConstants,
+    #[spirv(global_invocation_id)] id: UVec3,
+) {
+    let dimensions = shader_activity_dimensions(constants);
+    let tile_index = id.x;
+    if tile_index >= dimensions.count || tile_index as usize >= seeds.len() {
+        return;
+    }
+    let tile_x = tile_index % dimensions.width;
+    let tile_y = tile_index / dimensions.width;
+    seeds[tile_index as usize] = activity_tile_seed(
+        cells,
+        air,
+        constants.width,
+        constants.height,
+        tile_x,
+        tile_y,
+        constants.tick,
+        constants.seed,
+    );
+}
+
+/// Dilates exact base activity by one in-bounds Chebyshev tile.
+///
+/// One global invocation owns one row-major destination and fully overwrites
+/// the scheduled mask consumed by compaction and all eight sparse fine passes.
+#[cfg(target_arch = "spirv")]
+#[spirv(compute(threads(64)))]
+pub fn activity_halo(
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 0)] seeds: &[ActivitySeed],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 1)] scheduled: &mut [ActivityMask],
+    #[spirv(push_constant)] constants: &SimPushConstants,
+    #[spirv(global_invocation_id)] id: UVec3,
+) {
+    let dimensions = shader_activity_dimensions(constants);
+    let tile_index = id.x;
+    if tile_index >= dimensions.count || tile_index as usize >= scheduled.len() {
+        return;
+    }
+    let tile_x = tile_index % dimensions.width;
+    let tile_y = tile_index / dimensions.width;
+    scheduled[tile_index as usize] = activity_halo_mask(seeds, dimensions, tile_x, tile_y);
+}
+
+/// Atomically compacts the scheduled mask into the indirect tile prefix.
+///
+/// The engine resets the complete command to `{0, 1, 1}` before this pass. Each
+/// scheduled invocation atomically increments only x, reserves one unique
+/// prefix slot, writes its canonical tile index, and leaves y/z intact.
+#[cfg(target_arch = "spirv")]
+#[spirv(compute(threads(64)))]
+pub fn activity_compact(
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 0)] scheduled: &[ActivityMask],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 1)] compact: &mut [CompactTile],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 2)] command: &mut [IndirectDispatch],
+    #[spirv(push_constant)] constants: &SimPushConstants,
+    #[spirv(global_invocation_id)] id: UVec3,
+) {
+    let dimensions = shader_activity_dimensions(constants);
+    let tile_index = id.x;
+    if tile_index >= dimensions.count
+        || tile_index as usize >= scheduled.len()
+        || compact.len() < dimensions.count as usize
+        || command.is_empty()
+        || !scheduled[tile_index as usize].is_active()
+    {
+        return;
+    }
+    // SAFETY: `command[0].group_count_x` is the aligned first word of the
+    // declared storage/indirect command. The engine resets it to zero before
+    // this pass, one unique invocation increments at most once, and there are
+    // at most `dimensions.count` invocations, so the returned slot is unique,
+    // in range, and cannot overflow. QueueFamily scope covers the sole compute
+    // queue; acquire-release uniform-memory semantics publish the atomic count
+    // before the graph barrier to indirect consumers.
+    let slot = unsafe {
+        atomic_i_add::<
+            u32,
+            { Scope::QueueFamily as u32 },
+            {
+                Semantics::ACQUIRE_RELEASE
+                    .union(Semantics::UNIFORM_MEMORY)
+                    .bits()
+            },
+        >(&mut command[0].group_count_x, 1)
+    };
+    if slot < dimensions.count {
+        compact[slot as usize] = CompactTile { tile_index };
+    }
+}
+
+/// Updates one selected tile's canonical 2x2 matter primitive.
+///
+/// The indirect x workgroup identifies a compact-list slot; the 8x8 local ID
+/// selects a primitive origin. Writes are never clipped to the owning tile, so
+/// odd partitions may cross its right or bottom boundary exactly as dense work.
+#[cfg(target_arch = "spirv")]
+#[spirv(compute(threads(8, 8)))]
+pub fn matter_partition_sparse(
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 0)] cells: &mut [Cell],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 1)] air: &[AirCell],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 2)] compact: &[CompactTile],
+    #[spirv(push_constant)] constants: &SimPushConstants,
+    #[spirv(workgroup_id)] workgroup_id: UVec3,
+    #[spirv(local_invocation_id)] local_id: UVec3,
+) {
+    let dimensions = shader_activity_dimensions(constants);
+    let compact_index = workgroup_id.x as usize;
+    if compact_index >= compact.len() || dimensions.count == 0 {
+        return;
+    }
+    let tile_index = compact[compact_index].tile_index;
+    if tile_index >= dimensions.count {
+        return;
+    }
+    let tile_x = tile_index % dimensions.width;
+    let tile_y = tile_index / dimensions.width;
+    let origin =
+        activity_matter_origin(tile_x, tile_y, local_id.x, local_id.y, constants.partition);
+    update_sparse_matter_origin(cells, air, constants, origin[0], origin[1]);
+}
+
+/// Exchanges heat for both disjoint halves of one selected activity tile.
+///
+/// Each 8x8 lane owns two same-color pairs. Canonical origins define ownership,
+/// and pairs may write across tile boundaries without clipping.
+#[cfg(target_arch = "spirv")]
+#[spirv(compute(threads(8, 8)))]
+pub fn thermal_pair_sparse(
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 0)] cells: &mut [Cell],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 1)] compact: &[CompactTile],
+    #[spirv(push_constant)] constants: &SimPushConstants,
+    #[spirv(workgroup_id)] workgroup_id: UVec3,
+    #[spirv(local_invocation_id)] local_id: UVec3,
+) {
+    let dimensions = shader_activity_dimensions(constants);
+    let compact_index = workgroup_id.x as usize;
+    if compact_index >= compact.len() || dimensions.count == 0 {
+        return;
+    }
+    let tile_index = compact[compact_index].tile_index;
+    if tile_index >= dimensions.count {
+        return;
+    }
+    let tile_x = tile_index % dimensions.width;
+    let tile_y = tile_index / dimensions.width;
+    let mut half = 0_u32;
+    while half < 2 {
+        let pair = activity_heat_pair(
+            tile_x,
+            tile_y,
+            local_id.x,
+            local_id.y,
+            constants.partition,
+            half,
+        );
+        update_sparse_thermal_pair(cells, constants, pair);
+        half += 1;
+    }
+}
+
+#[cfg(target_arch = "spirv")]
+fn shader_activity_dimensions(constants: &SimPushConstants) -> ActivityDimensions {
+    let width = activity_extent(constants.width);
+    let height = activity_extent(constants.height);
+    let count = if width == 0 || height == 0 || width > u32::MAX / height {
+        0
+    } else {
+        width * height
+    };
+    ActivityDimensions {
+        width,
+        height,
+        count,
+    }
+}
+
+#[cfg(target_arch = "spirv")]
+fn update_sparse_matter_origin(
+    cells: &mut [Cell],
+    air: &[AirCell],
+    constants: &SimPushConstants,
+    origin_x: u32,
+    origin_y: u32,
+) {
+    if origin_x == ACTIVITY_INVALID_COORDINATE || origin_y == ACTIVITY_INVALID_COORDINATE {
+        return;
+    }
+    if origin_x + 1 >= constants.width || origin_y + 1 >= constants.height {
+        return;
+    }
+    let top_left = origin_y * constants.width + origin_x;
+    let indices = [
+        top_left,
+        top_left + 1,
+        top_left + constants.width,
+        top_left + constants.width + 1,
+    ];
+    if indices[3] as usize >= cells.len() {
+        return;
+    }
+    let block = [
+        cells[indices[0] as usize],
+        cells[indices[1] as usize],
+        cells[indices[2] as usize],
+        cells[indices[3] as usize],
+    ];
+    let random = counter_random(
+        top_left,
+        constants.tick,
+        constants.partition,
+        constants.seed,
+    );
+    let air_width = air_extent(constants.width);
+    let air_x = (origin_x + 1) / AIR_SCALE;
+    let air_y = (origin_y + 1) / AIR_SCALE;
+    let air_index = air_y * air_width + air_x;
+    let local_air = if (air_index as usize) < air.len() {
+        air[air_index as usize]
+    } else {
+        AirCell::default()
+    };
+    let updated = update_matter_block_with_air(block, random, local_air);
+    cells[indices[0] as usize] = updated[0];
+    cells[indices[1] as usize] = updated[1];
+    cells[indices[2] as usize] = updated[2];
+    cells[indices[3] as usize] = updated[3];
+}
+
+#[cfg(target_arch = "spirv")]
+fn update_sparse_thermal_pair(cells: &mut [Cell], constants: &SimPushConstants, pair: [u32; 4]) {
+    if pair[0] == ACTIVITY_INVALID_COORDINATE
+        || pair[1] == ACTIVITY_INVALID_COORDINATE
+        || pair[2] == ACTIVITY_INVALID_COORDINATE
+        || pair[3] == ACTIVITY_INVALID_COORDINATE
+        || pair[0] >= constants.width
+        || pair[2] >= constants.width
+        || pair[1] >= constants.height
+        || pair[3] >= constants.height
+    {
+        return;
+    }
+    let first_index = pair[1] * constants.width + pair[0];
+    let second_index = pair[3] * constants.width + pair[2];
+    if first_index as usize >= cells.len() || second_index as usize >= cells.len() {
+        return;
+    }
+    let result = update_thermal_pair(cells[first_index as usize], cells[second_index as usize]);
+    cells[first_index as usize] = result.first;
+    cells[second_index as usize] = result.second;
 }
 
 /// Updates one disjoint 2×2 block of the selected Margolus partition.

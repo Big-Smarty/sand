@@ -1,6 +1,21 @@
 [
   {
     "source_path": "../../assets/shaders/generated/sand_shaders.spv",
+    "entry_point": "activity_compact",
+    "wgsl_entry_point": "activity_compact"
+  },
+  {
+    "source_path": "../../assets/shaders/generated/sand_shaders.spv",
+    "entry_point": "activity_halo",
+    "wgsl_entry_point": "activity_halo"
+  },
+  {
+    "source_path": "../../assets/shaders/generated/sand_shaders.spv",
+    "entry_point": "activity_probe",
+    "wgsl_entry_point": "activity_probe"
+  },
+  {
+    "source_path": "../../assets/shaders/generated/sand_shaders.spv",
     "entry_point": "air_cell_couple",
     "wgsl_entry_point": "air_cell_couple"
   },
@@ -46,6 +61,11 @@
   },
   {
     "source_path": "../../assets/shaders/generated/sand_shaders.spv",
+    "entry_point": "matter_partition_sparse",
+    "wgsl_entry_point": "matter_partition_sparse"
+  },
+  {
+    "source_path": "../../assets/shaders/generated/sand_shaders.spv",
     "entry_point": "overlay_fragment",
     "wgsl_entry_point": "overlay_fragment"
   },
@@ -83,5 +103,10 @@
     "source_path": "../../assets/shaders/generated/sand_shaders.spv",
     "entry_point": "thermal_pair",
     "wgsl_entry_point": "thermal_pair"
+  },
+  {
+    "source_path": "../../assets/shaders/generated/sand_shaders.spv",
+    "entry_point": "thermal_pair_sparse",
+    "wgsl_entry_point": "thermal_pair_sparse"
   }
 ]
