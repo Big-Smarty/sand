@@ -54,16 +54,20 @@ mod tests {
 
     use super::PROBE_SPIRV;
 
-    const ENTRY_POINTS: [&str; 17] = [
+    const ENTRY_POINTS: [&str; 22] = [
         "air_cell_couple",
         "air_pressure",
         "air_sources",
         "air_transport",
         "air_velocity",
+        "activity_compact",
+        "activity_halo",
+        "activity_probe",
         "apply_edits",
         "count_materials",
         "fullscreen_vertex",
         "matter_partition",
+        "matter_partition_sparse",
         "overlay_fragment",
         "overlay_vertex",
         "present_cells_fragment",
@@ -72,6 +76,7 @@ mod tests {
         "thermal_diagnostics",
         "thermal_evaluate",
         "thermal_pair",
+        "thermal_pair_sparse",
     ];
 
     #[test]
@@ -95,15 +100,15 @@ mod tests {
         let lock = include_str!("../../../../assets/shaders/generated/SHADERS.lock");
         assert!(lock.contains(
             "source.crates/sand-shaders/src/lib.rs.sha256 = \
-             \"b9b41e9fc34446fd8a5535259d6cfdb998499ed70bc840e03df3e93d08da5129\""
+             \"80f0ef4c68bcfa38898f686f739692c088c86e314453d83b064e988eb3f3f5ae\""
         ));
         assert!(lock.contains(
             "source.crates/sand-shared/src/lib.rs.sha256 = \
-             \"0576da66da1ffe49700caa691634689360a0074a2f03723890f937b45e9d1e91\""
+             \"b6f866ff27d07388c5f43267b2a307560df398893c18e0f40c6ddf864234be5d\""
         ));
         assert!(lock.contains(
             "sand_shaders.spv.sha256 = \
-             \"715ad1f02c5304237198313fc724ac1ea49638303b9e2eddd2e84df5c852193c\""
+             \"a89c4a7b78a9691579626fa336839bd0e43c01c23334a8688162b3585af9b9e2\""
         ));
 
         let reflected = spirv_entry_points(PROBE_SPIRV);

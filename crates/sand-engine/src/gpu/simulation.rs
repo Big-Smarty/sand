@@ -10,8 +10,9 @@ use std::{
 };
 
 use sand_shared::{
-    AirCell, AirDimensions, Cell, DebugCounters, EditCell, MaterialId, SimPushConstants,
-    ThermalDiagnostics, checked_air_dimensions,
+    ActivityDimensions, ActivityMask, ActivitySeed, AirCell, AirDimensions, Cell, CompactTile,
+    DebugCounters, EditCell, IndirectDispatch, MaterialId, SimPushConstants, ThermalDiagnostics,
+    checked_activity_dimensions, checked_air_dimensions,
 };
 use thiserror::Error;
 use vulkano::{
@@ -20,11 +21,14 @@ use vulkano::{
         DescriptorBufferInfo, DescriptorSet, WriteDescriptorSet,
         allocator::StandardDescriptorSetAllocator,
     },
+    device::DeviceOwned,
     memory::allocator::{AllocationCreateInfo, DeviceLayout, MemoryTypeFilter},
     pipeline::{
         ComputePipeline, Pipeline, PipelineBindPoint, PipelineLayout,
         PipelineShaderStageCreateInfo, compute::ComputePipelineCreateInfo,
     },
+    query::{QueryPool, QueryPoolCreateInfo, QueryResultFlags, QueryType},
+    sync::PipelineStage,
 };
 use vulkano_taskgraph::{
     Id, QueueFamilyType, Task, TaskContext, TaskResult,
@@ -34,7 +38,9 @@ use vulkano_taskgraph::{
 };
 
 use crate::persistence::{PersistenceError, Snapshot};
-use crate::{EditBatch, SimulationConfig};
+use crate::{
+    EditBatch, GpuStageTiming, SimulationConfig, SimulationSchedule, SimulationStage, Telemetry,
+};
 
 use super::GpuContext;
 
@@ -59,6 +65,14 @@ pub enum SimulationError {
         requested: [u32; 2],
         /// Device workgroup-count limits for X and Y.
         limit: [u32; 2],
+    },
+    /// The activity tile count exceeds the indirect-dispatch X-axis limit.
+    #[error("activity dispatch groups {requested} exceed device X-axis limit {limit}")]
+    ActivityDispatchLimit {
+        /// Required compact-tile group count.
+        requested: u32,
+        /// Device workgroup-count limit for X.
+        limit: u32,
     },
     /// A Vulkan or TaskGraph object could not be created.
     #[error("could not create simulation resource: {0}")]
@@ -89,7 +103,69 @@ pub enum SimulationError {
 struct SimulationWorld {
     constants: SimPushConstants,
     edits: Vec<EditCell>,
+    timestamp_pool: Option<Arc<QueryPool>>,
+    timing_schedule: Option<SimulationSchedule>,
 }
+
+#[derive(Clone, Copy, Debug)]
+struct PendingTelemetry {
+    sample_tick: u32,
+    effective_schedule: SimulationSchedule,
+}
+
+#[derive(Clone, Debug)]
+enum TelemetryEpoch {
+    Pending(PendingTelemetry),
+    Ready(Telemetry),
+}
+
+const DENSE_STAGES: [SimulationStage; 18] = [
+    SimulationStage::ApplyEdits,
+    SimulationStage::MatterP0,
+    SimulationStage::MatterP1,
+    SimulationStage::MatterP2,
+    SimulationStage::MatterP3,
+    SimulationStage::HeatH0,
+    SimulationStage::HeatH1,
+    SimulationStage::HeatV0,
+    SimulationStage::HeatV1,
+    SimulationStage::CellAmbientCoupling,
+    SimulationStage::ThermalEvaluate,
+    SimulationStage::AirSources,
+    SimulationStage::ThermalCommit,
+    SimulationStage::AirPressure,
+    SimulationStage::AirVelocity,
+    SimulationStage::AirTransport,
+    SimulationStage::MaterialStatistics,
+    SimulationStage::ThermalDiagnostics,
+];
+
+const ACTIVITY_STAGES: [SimulationStage; 22] = [
+    SimulationStage::ApplyEdits,
+    SimulationStage::ActivityProbe,
+    SimulationStage::ActivityHalo,
+    SimulationStage::IndirectReset,
+    SimulationStage::ActivityCompact,
+    SimulationStage::MatterP0,
+    SimulationStage::MatterP1,
+    SimulationStage::MatterP2,
+    SimulationStage::MatterP3,
+    SimulationStage::HeatH0,
+    SimulationStage::HeatH1,
+    SimulationStage::HeatV0,
+    SimulationStage::HeatV1,
+    SimulationStage::CellAmbientCoupling,
+    SimulationStage::ThermalEvaluate,
+    SimulationStage::AirSources,
+    SimulationStage::ThermalCommit,
+    SimulationStage::AirPressure,
+    SimulationStage::AirVelocity,
+    SimulationStage::AirTransport,
+    SimulationStage::MaterialStatistics,
+    SimulationStage::ThermalDiagnostics,
+];
+
+const ACTIVITY_QUERY_COUNT: u32 = ACTIVITY_STAGES.len() as u32 + 1;
 
 #[cfg(test)]
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -98,6 +174,16 @@ enum RestoreFailureInjection {
     None,
     BeforeSubmission,
     AfterSubmission,
+}
+
+#[cfg(test)]
+struct PhaseEightScratchReadback {
+    proposals: Vec<Cell>,
+    air_b: Vec<AirCell>,
+    obstruction: Vec<u32>,
+    base_activity: Vec<ActivitySeed>,
+    scheduled_activity: Vec<ActivityMask>,
+    compact_tiles: Vec<CompactTile>,
 }
 
 /// GPU-owned matter, thermal, reaction, and diagnostic simulation state.
@@ -116,18 +202,29 @@ pub struct GpuSimulation {
     air_a: Id<Buffer>,
     air_b: Id<Buffer>,
     obstruction_mask: Id<Buffer>,
+    _activity_base: Id<Buffer>,
+    _activity_scheduled: Id<Buffer>,
+    _compact_tiles: Id<Buffer>,
+    indirect_command: Id<Buffer>,
     counters: Id<Buffer>,
     thermal_diagnostics: Id<Buffer>,
     transfer_readback: Id<Buffer>,
     transfer_upload: Id<Buffer>,
     air_transfer_readback: Id<Buffer>,
     air_transfer_upload: Id<Buffer>,
-    graph: ExecutableTaskGraph<SimulationWorld>,
+    dense_graph: ExecutableTaskGraph<SimulationWorld>,
+    activity_graph: Option<ExecutableTaskGraph<SimulationWorld>>,
     edit_graph: ExecutableTaskGraph<SimulationWorld>,
     world: SimulationWorld,
     cell_count: u32,
     air_dimensions: AirDimensions,
+    activity_dimensions: ActivityDimensions,
     tick: u32,
+    requested_schedule: SimulationSchedule,
+    force_dense_next_tick: bool,
+    timestamp_valid_bits: Option<u32>,
+    timestamp_period_ns: f32,
+    telemetry_epoch: Option<TelemetryEpoch>,
     poisoned: Arc<AtomicBool>,
     #[cfg(test)]
     restore_failure_injection: RestoreFailureInjection,
@@ -160,6 +257,20 @@ pub struct InspectedState {
 impl GpuSimulation {
     /// Allocates an empty authoritative grid and compiles persistent simulation graphs.
     pub fn new(context: &GpuContext, config: SimulationConfig) -> Result<Self, SimulationError> {
+        Self::new_with_schedule(context, config, SimulationSchedule::Dense)
+    }
+
+    /// Allocates a grid with an explicit full-tick execution schedule.
+    ///
+    /// Dense remains the ordinary-constructor default until the frozen Phase 8
+    /// benchmark promotion gate has been met. Explicit activity construction
+    /// rejects extents whose compact tile count cannot fit one indirect X-axis
+    /// dispatch.
+    pub fn new_with_schedule(
+        context: &GpuContext,
+        config: SimulationConfig,
+        schedule: SimulationSchedule,
+    ) -> Result<Self, SimulationError> {
         let Some(cell_count) = config.width.checked_mul(config.height) else {
             return Err(SimulationError::InvalidExtent {
                 width: config.width,
@@ -173,6 +284,12 @@ impl GpuSimulation {
             });
         }
         let air_dimensions = checked_air_dimensions(config.width, config.height).ok_or(
+            SimulationError::InvalidExtent {
+                width: config.width,
+                height: config.height,
+            },
+        )?;
+        let activity_dimensions = checked_activity_dimensions(config.width, config.height).ok_or(
             SimulationError::InvalidExtent {
                 width: config.width,
                 height: config.height,
@@ -207,14 +324,45 @@ impl GpuSimulation {
                 .max(vertical_heat_groups[1])
                 .max(air_groups[1]),
         ];
+        if schedule == SimulationSchedule::Activity && activity_dimensions.count > limits[0] {
+            return Err(SimulationError::ActivityDispatchLimit {
+                requested: activity_dimensions.count,
+                limit: limits[0],
+            });
+        }
         if required_groups[0] > limits[0] || required_groups[1] > limits[1] {
             return Err(SimulationError::DispatchLimit {
                 requested: required_groups,
                 limit: [limits[0], limits[1]],
             });
         }
+        let queue_family = &context.device().physical_device().queue_family_properties()
+            [context.queue().queue_family_index() as usize];
+        let timestamp_valid_bits = queue_family.timestamp_valid_bits;
+        let timestamp_period_ns = context
+            .device()
+            .physical_device()
+            .properties()
+            .timestamp_period;
+        let timestamp_pool = timestamp_valid_bits
+            .map(|_| {
+                QueryPool::new(
+                    context.device(),
+                    &QueryPoolCreateInfo {
+                        query_count: ACTIVITY_QUERY_COUNT,
+                        ..QueryPoolCreateInfo::new(QueryType::Timestamp)
+                    },
+                )
+            })
+            .transpose()
+            .map_err(|error| SimulationError::Create(error.to_string()))?;
 
         let resources = context.resources();
+        let test_transfer_src = if cfg!(test) {
+            BufferUsage::TRANSFER_SRC
+        } else {
+            BufferUsage::empty()
+        };
         let cells = resources
             .create_buffer(
                 &BufferCreateInfo {
@@ -249,7 +397,7 @@ impl GpuSimulation {
         let proposals = resources
             .create_buffer(
                 &BufferCreateInfo {
-                    usage: BufferUsage::STORAGE_BUFFER,
+                    usage: BufferUsage::STORAGE_BUFFER | test_transfer_src,
                     ..Default::default()
                 },
                 &AllocationCreateInfo {
@@ -295,6 +443,70 @@ impl GpuSimulation {
                 },
                 DeviceLayout::new_unsized::<[u32]>(air_dimensions.count as u64)
                     .ok_or_else(|| SimulationError::Create("air mask layout overflow".into()))?,
+            )
+            .map_err(|error| SimulationError::Create(error.to_string()))?;
+        let activity_base = resources
+            .create_buffer(
+                &BufferCreateInfo {
+                    usage: BufferUsage::STORAGE_BUFFER | test_transfer_src,
+                    ..Default::default()
+                },
+                &AllocationCreateInfo {
+                    memory_type_filter: MemoryTypeFilter::PREFER_DEVICE,
+                    ..Default::default()
+                },
+                DeviceLayout::new_unsized::<[ActivitySeed]>(activity_dimensions.count as u64)
+                    .ok_or_else(|| {
+                        SimulationError::Create("base activity layout overflow".into())
+                    })?,
+            )
+            .map_err(|error| SimulationError::Create(error.to_string()))?;
+        let activity_scheduled = resources
+            .create_buffer(
+                &BufferCreateInfo {
+                    usage: BufferUsage::STORAGE_BUFFER | test_transfer_src,
+                    ..Default::default()
+                },
+                &AllocationCreateInfo {
+                    memory_type_filter: MemoryTypeFilter::PREFER_DEVICE,
+                    ..Default::default()
+                },
+                DeviceLayout::new_unsized::<[ActivityMask]>(activity_dimensions.count as u64)
+                    .ok_or_else(|| {
+                        SimulationError::Create("scheduled activity layout overflow".into())
+                    })?,
+            )
+            .map_err(|error| SimulationError::Create(error.to_string()))?;
+        let compact_tiles = resources
+            .create_buffer(
+                &BufferCreateInfo {
+                    usage: BufferUsage::STORAGE_BUFFER | test_transfer_src,
+                    ..Default::default()
+                },
+                &AllocationCreateInfo {
+                    memory_type_filter: MemoryTypeFilter::PREFER_DEVICE,
+                    ..Default::default()
+                },
+                DeviceLayout::new_unsized::<[CompactTile]>(activity_dimensions.count as u64)
+                    .ok_or_else(|| {
+                        SimulationError::Create("compact tile layout overflow".into())
+                    })?,
+            )
+            .map_err(|error| SimulationError::Create(error.to_string()))?;
+        let indirect_command = resources
+            .create_buffer(
+                &BufferCreateInfo {
+                    usage: BufferUsage::STORAGE_BUFFER
+                        | BufferUsage::INDIRECT_BUFFER
+                        | BufferUsage::TRANSFER_DST,
+                    ..Default::default()
+                },
+                &AllocationCreateInfo {
+                    memory_type_filter: MemoryTypeFilter::PREFER_HOST
+                        | MemoryTypeFilter::HOST_RANDOM_ACCESS,
+                    ..Default::default()
+                },
+                DeviceLayout::new_sized::<IndirectDispatch>(),
             )
             .map_err(|error| SimulationError::Create(error.to_string()))?;
         let counters = resources
@@ -392,6 +604,14 @@ impl GpuSimulation {
         let edit_pipeline = create_compute_pipeline(context, &module, "apply_edits")?;
         let matter_pipeline = create_compute_pipeline(context, &module, "matter_partition")?;
         let thermal_pair_pipeline = create_compute_pipeline(context, &module, "thermal_pair")?;
+        let activity_probe_pipeline = create_compute_pipeline(context, &module, "activity_probe")?;
+        let activity_halo_pipeline = create_compute_pipeline(context, &module, "activity_halo")?;
+        let activity_compact_pipeline =
+            create_compute_pipeline(context, &module, "activity_compact")?;
+        let sparse_matter_pipeline =
+            create_compute_pipeline(context, &module, "matter_partition_sparse")?;
+        let sparse_thermal_pair_pipeline =
+            create_compute_pipeline(context, &module, "thermal_pair_sparse")?;
         let thermal_evaluate_pipeline =
             create_compute_pipeline(context, &module, "thermal_evaluate")?;
         let thermal_commit_pipeline = create_compute_pipeline(context, &module, "thermal_commit")?;
@@ -414,6 +634,10 @@ impl GpuSimulation {
         let physical_air_a = resources.buffer(air_a).buffer().clone();
         let physical_air_b = resources.buffer(air_b).buffer().clone();
         let physical_obstruction_mask = resources.buffer(obstruction_mask).buffer().clone();
+        let physical_activity_base = resources.buffer(activity_base).buffer().clone();
+        let physical_activity_scheduled = resources.buffer(activity_scheduled).buffer().clone();
+        let physical_compact_tiles = resources.buffer(compact_tiles).buffer().clone();
+        let physical_indirect_command = resources.buffer(indirect_command).buffer().clone();
         let physical_counters = resources.buffer(counters).buffer().clone();
         let physical_thermal_diagnostics = resources.buffer(thermal_diagnostics).buffer().clone();
         let edit_set = DescriptorSet::new(
@@ -470,6 +694,137 @@ impl GpuSimulation {
                     ..Default::default()
                 },
             )],
+            &[],
+        )
+        .map_err(|error| SimulationError::Create(error.to_string()))?;
+        let activity_probe_set = DescriptorSet::new(
+            &allocator,
+            &activity_probe_pipeline.layout().set_layouts()[0],
+            &[
+                WriteDescriptorSet::buffer(
+                    0,
+                    &DescriptorBufferInfo {
+                        buffer: Some(&physical_cells),
+                        ..Default::default()
+                    },
+                ),
+                WriteDescriptorSet::buffer(
+                    1,
+                    &DescriptorBufferInfo {
+                        buffer: Some(&physical_air_a),
+                        ..Default::default()
+                    },
+                ),
+                WriteDescriptorSet::buffer(
+                    2,
+                    &DescriptorBufferInfo {
+                        buffer: Some(&physical_activity_base),
+                        ..Default::default()
+                    },
+                ),
+            ],
+            &[],
+        )
+        .map_err(|error| SimulationError::Create(error.to_string()))?;
+        let activity_halo_set = DescriptorSet::new(
+            &allocator,
+            &activity_halo_pipeline.layout().set_layouts()[0],
+            &[
+                WriteDescriptorSet::buffer(
+                    0,
+                    &DescriptorBufferInfo {
+                        buffer: Some(&physical_activity_base),
+                        ..Default::default()
+                    },
+                ),
+                WriteDescriptorSet::buffer(
+                    1,
+                    &DescriptorBufferInfo {
+                        buffer: Some(&physical_activity_scheduled),
+                        ..Default::default()
+                    },
+                ),
+            ],
+            &[],
+        )
+        .map_err(|error| SimulationError::Create(error.to_string()))?;
+        let activity_compact_set = DescriptorSet::new(
+            &allocator,
+            &activity_compact_pipeline.layout().set_layouts()[0],
+            &[
+                WriteDescriptorSet::buffer(
+                    0,
+                    &DescriptorBufferInfo {
+                        buffer: Some(&physical_activity_scheduled),
+                        ..Default::default()
+                    },
+                ),
+                WriteDescriptorSet::buffer(
+                    1,
+                    &DescriptorBufferInfo {
+                        buffer: Some(&physical_compact_tiles),
+                        ..Default::default()
+                    },
+                ),
+                WriteDescriptorSet::buffer(
+                    2,
+                    &DescriptorBufferInfo {
+                        buffer: Some(&physical_indirect_command),
+                        ..Default::default()
+                    },
+                ),
+            ],
+            &[],
+        )
+        .map_err(|error| SimulationError::Create(error.to_string()))?;
+        let sparse_matter_set = DescriptorSet::new(
+            &allocator,
+            &sparse_matter_pipeline.layout().set_layouts()[0],
+            &[
+                WriteDescriptorSet::buffer(
+                    0,
+                    &DescriptorBufferInfo {
+                        buffer: Some(&physical_cells),
+                        ..Default::default()
+                    },
+                ),
+                WriteDescriptorSet::buffer(
+                    1,
+                    &DescriptorBufferInfo {
+                        buffer: Some(&physical_air_a),
+                        ..Default::default()
+                    },
+                ),
+                WriteDescriptorSet::buffer(
+                    2,
+                    &DescriptorBufferInfo {
+                        buffer: Some(&physical_compact_tiles),
+                        ..Default::default()
+                    },
+                ),
+            ],
+            &[],
+        )
+        .map_err(|error| SimulationError::Create(error.to_string()))?;
+        let sparse_thermal_pair_set = DescriptorSet::new(
+            &allocator,
+            &sparse_thermal_pair_pipeline.layout().set_layouts()[0],
+            &[
+                WriteDescriptorSet::buffer(
+                    0,
+                    &DescriptorBufferInfo {
+                        buffer: Some(&physical_cells),
+                        ..Default::default()
+                    },
+                ),
+                WriteDescriptorSet::buffer(
+                    1,
+                    &DescriptorBufferInfo {
+                        buffer: Some(&physical_compact_tiles),
+                        ..Default::default()
+                    },
+                ),
+            ],
             &[],
         )
         .map_err(|error| SimulationError::Create(error.to_string()))?;
@@ -799,9 +1154,9 @@ impl GpuSimulation {
                 "cell ambient coupling",
                 QueueFamilyType::Compute,
                 ComputeTask {
-                    pipeline: air_cell_couple_pipeline,
-                    descriptor_set: air_cell_couple_set,
-                    kind: ComputeKind::Air,
+                    pipeline: air_cell_couple_pipeline.clone(),
+                    descriptor_set: air_cell_couple_set.clone(),
+                    kind: ComputeKind::CellAmbientCoupling,
                     host_buffer: None,
                 },
             )
@@ -824,8 +1179,8 @@ impl GpuSimulation {
                 "thermal evaluate",
                 QueueFamilyType::Compute,
                 ComputeTask {
-                    pipeline: thermal_evaluate_pipeline,
-                    descriptor_set: thermal_evaluate_set,
+                    pipeline: thermal_evaluate_pipeline.clone(),
+                    descriptor_set: thermal_evaluate_set.clone(),
                     kind: ComputeKind::ThermalEvaluate,
                     host_buffer: Some(thermal_diagnostics),
                 },
@@ -847,9 +1202,9 @@ impl GpuSimulation {
                 "air sources and obstruction",
                 QueueFamilyType::Compute,
                 ComputeTask {
-                    pipeline: air_sources_pipeline,
-                    descriptor_set: air_sources_set,
-                    kind: ComputeKind::Air,
+                    pipeline: air_sources_pipeline.clone(),
+                    descriptor_set: air_sources_set.clone(),
+                    kind: ComputeKind::AirSources,
                     host_buffer: None,
                 },
             )
@@ -867,8 +1222,8 @@ impl GpuSimulation {
                 "thermal commit",
                 QueueFamilyType::Compute,
                 ComputeTask {
-                    pipeline: thermal_commit_pipeline,
-                    descriptor_set: thermal_commit_set,
+                    pipeline: thermal_commit_pipeline.clone(),
+                    descriptor_set: thermal_commit_set.clone(),
                     kind: ComputeKind::ThermalCommit,
                     host_buffer: None,
                 },
@@ -884,9 +1239,9 @@ impl GpuSimulation {
                 "air pressure",
                 QueueFamilyType::Compute,
                 ComputeTask {
-                    pipeline: air_pressure_pipeline,
-                    descriptor_set: air_pressure_set,
-                    kind: ComputeKind::Air,
+                    pipeline: air_pressure_pipeline.clone(),
+                    descriptor_set: air_pressure_set.clone(),
+                    kind: ComputeKind::AirPressure,
                     host_buffer: None,
                 },
             )
@@ -902,9 +1257,9 @@ impl GpuSimulation {
                 "air velocity",
                 QueueFamilyType::Compute,
                 ComputeTask {
-                    pipeline: air_velocity_pipeline,
-                    descriptor_set: air_velocity_set,
-                    kind: ComputeKind::Air,
+                    pipeline: air_velocity_pipeline.clone(),
+                    descriptor_set: air_velocity_set.clone(),
+                    kind: ComputeKind::AirVelocity,
                     host_buffer: None,
                 },
             )
@@ -920,9 +1275,9 @@ impl GpuSimulation {
                 "air transport",
                 QueueFamilyType::Compute,
                 ComputeTask {
-                    pipeline: air_transport_pipeline,
-                    descriptor_set: air_transport_set,
-                    kind: ComputeKind::Air,
+                    pipeline: air_transport_pipeline.clone(),
+                    descriptor_set: air_transport_set.clone(),
+                    kind: ComputeKind::AirTransport,
                     host_buffer: None,
                 },
             )
@@ -991,7 +1346,7 @@ impl GpuSimulation {
         // Evaluate fully overwrites one proposal per checked index before both
         // sources and commit read it. Declared host diagnostic/counter resets
         // are flushed before their queue-family-scope atomic dispatches.
-        let graph = unsafe {
+        let dense_graph = unsafe {
             task_graph.compile(&CompileInfo {
                 queues: &[context.queue()],
                 present_queue: None,
@@ -1000,6 +1355,366 @@ impl GpuSimulation {
             })
         }
         .map_err(|error| SimulationError::Create(format!("{error:?}")))?;
+
+        let activity_graph = if activity_dimensions.count <= limits[0] {
+            let mut activity_task_graph = TaskGraph::new(resources);
+            activity_task_graph.add_host_buffer_access(edits, HostAccessType::Write);
+            activity_task_graph.add_host_buffer_access(counters, HostAccessType::Write);
+            activity_task_graph.add_host_buffer_access(thermal_diagnostics, HostAccessType::Write);
+            let activity_edit_node = activity_task_graph
+                .create_task_node(
+                    "apply coalesced edits",
+                    QueueFamilyType::Compute,
+                    ComputeTask {
+                        pipeline: edit_pipeline.clone(),
+                        descriptor_set: edit_set.clone(),
+                        kind: ComputeKind::Edits,
+                        host_buffer: Some(edits),
+                    },
+                )
+                .buffer_access(cells, AccessTypes::COMPUTE_SHADER_STORAGE_WRITE)
+                .buffer_access(edits, AccessTypes::COMPUTE_SHADER_STORAGE_READ)
+                .build();
+            let probe_node = activity_task_graph
+                .create_task_node(
+                    "activity probe",
+                    QueueFamilyType::Compute,
+                    ComputeTask {
+                        pipeline: activity_probe_pipeline,
+                        descriptor_set: activity_probe_set,
+                        kind: ComputeKind::ActivityProbe,
+                        host_buffer: None,
+                    },
+                )
+                .buffer_access(cells, AccessTypes::COMPUTE_SHADER_STORAGE_READ)
+                .buffer_access(air_a, AccessTypes::COMPUTE_SHADER_STORAGE_READ)
+                .buffer_access(activity_base, AccessTypes::COMPUTE_SHADER_STORAGE_WRITE)
+                .build();
+            activity_task_graph
+                .add_edge(activity_edit_node, probe_node)
+                .map_err(|error| SimulationError::Create(error.to_string()))?;
+            let halo_node = activity_task_graph
+                .create_task_node(
+                    "activity halo",
+                    QueueFamilyType::Compute,
+                    ComputeTask {
+                        pipeline: activity_halo_pipeline,
+                        descriptor_set: activity_halo_set,
+                        kind: ComputeKind::ActivityHalo,
+                        host_buffer: None,
+                    },
+                )
+                .buffer_access(activity_base, AccessTypes::COMPUTE_SHADER_STORAGE_READ)
+                .buffer_access(
+                    activity_scheduled,
+                    AccessTypes::COMPUTE_SHADER_STORAGE_WRITE,
+                )
+                .build();
+            activity_task_graph
+                .add_edge(probe_node, halo_node)
+                .map_err(|error| SimulationError::Create(error.to_string()))?;
+            let reset_node = activity_task_graph
+                .create_task_node(
+                    "indirect command reset",
+                    QueueFamilyType::Compute,
+                    IndirectResetTask {
+                        command: indirect_command,
+                    },
+                )
+                .buffer_access(indirect_command, AccessTypes::COPY_TRANSFER_WRITE)
+                .build();
+            activity_task_graph
+                .add_edge(halo_node, reset_node)
+                .map_err(|error| SimulationError::Create(error.to_string()))?;
+            let compact_node = activity_task_graph
+                .create_task_node(
+                    "activity compact",
+                    QueueFamilyType::Compute,
+                    ComputeTask {
+                        pipeline: activity_compact_pipeline,
+                        descriptor_set: activity_compact_set,
+                        kind: ComputeKind::ActivityCompact,
+                        host_buffer: None,
+                    },
+                )
+                .buffer_access(activity_scheduled, AccessTypes::COMPUTE_SHADER_STORAGE_READ)
+                .buffer_access(compact_tiles, AccessTypes::COMPUTE_SHADER_STORAGE_WRITE)
+                .buffer_access(
+                    indirect_command,
+                    AccessTypes::COMPUTE_SHADER_STORAGE_READ
+                        | AccessTypes::COMPUTE_SHADER_STORAGE_WRITE,
+                )
+                .build();
+            activity_task_graph
+                .add_edge(reset_node, compact_node)
+                .map_err(|error| SimulationError::Create(error.to_string()))?;
+
+            let mut activity_previous = compact_node;
+            for partition in 0..4 {
+                let node = activity_task_graph
+                    .create_task_node(
+                        "sparse matter partition",
+                        QueueFamilyType::Compute,
+                        ComputeTask {
+                            pipeline: sparse_matter_pipeline.clone(),
+                            descriptor_set: sparse_matter_set.clone(),
+                            kind: ComputeKind::SparseMatter {
+                                partition,
+                                command: indirect_command,
+                                tile_count: activity_dimensions.count,
+                            },
+                            host_buffer: None,
+                        },
+                    )
+                    .buffer_access(
+                        cells,
+                        AccessTypes::COMPUTE_SHADER_STORAGE_READ
+                            | AccessTypes::COMPUTE_SHADER_STORAGE_WRITE,
+                    )
+                    .buffer_access(air_a, AccessTypes::COMPUTE_SHADER_STORAGE_READ)
+                    .buffer_access(compact_tiles, AccessTypes::COMPUTE_SHADER_STORAGE_READ)
+                    .buffer_access(indirect_command, AccessTypes::INDIRECT_COMMAND_READ)
+                    .build();
+                activity_task_graph
+                    .add_edge(activity_previous, node)
+                    .map_err(|error| SimulationError::Create(error.to_string()))?;
+                activity_previous = node;
+            }
+            for partition in 0..4 {
+                let node = activity_task_graph
+                    .create_task_node(
+                        "sparse thermal pair color",
+                        QueueFamilyType::Compute,
+                        ComputeTask {
+                            pipeline: sparse_thermal_pair_pipeline.clone(),
+                            descriptor_set: sparse_thermal_pair_set.clone(),
+                            kind: ComputeKind::SparseThermalPair {
+                                partition,
+                                command: indirect_command,
+                                tile_count: activity_dimensions.count,
+                            },
+                            host_buffer: None,
+                        },
+                    )
+                    .buffer_access(
+                        cells,
+                        AccessTypes::COMPUTE_SHADER_STORAGE_READ
+                            | AccessTypes::COMPUTE_SHADER_STORAGE_WRITE,
+                    )
+                    .buffer_access(compact_tiles, AccessTypes::COMPUTE_SHADER_STORAGE_READ)
+                    .buffer_access(indirect_command, AccessTypes::INDIRECT_COMMAND_READ)
+                    .build();
+                activity_task_graph
+                    .add_edge(activity_previous, node)
+                    .map_err(|error| SimulationError::Create(error.to_string()))?;
+                activity_previous = node;
+            }
+
+            let activity_couple_node = activity_task_graph
+                .create_task_node(
+                    "cell ambient coupling",
+                    QueueFamilyType::Compute,
+                    ComputeTask {
+                        pipeline: air_cell_couple_pipeline,
+                        descriptor_set: air_cell_couple_set,
+                        kind: ComputeKind::CellAmbientCoupling,
+                        host_buffer: None,
+                    },
+                )
+                .buffer_access(
+                    cells,
+                    AccessTypes::COMPUTE_SHADER_STORAGE_READ
+                        | AccessTypes::COMPUTE_SHADER_STORAGE_WRITE,
+                )
+                .buffer_access(
+                    air_a,
+                    AccessTypes::COMPUTE_SHADER_STORAGE_READ
+                        | AccessTypes::COMPUTE_SHADER_STORAGE_WRITE,
+                )
+                .build();
+            activity_task_graph
+                .add_edge(activity_previous, activity_couple_node)
+                .map_err(|error| SimulationError::Create(error.to_string()))?;
+            let activity_evaluate_node = activity_task_graph
+                .create_task_node(
+                    "thermal evaluate",
+                    QueueFamilyType::Compute,
+                    ComputeTask {
+                        pipeline: thermal_evaluate_pipeline,
+                        descriptor_set: thermal_evaluate_set,
+                        kind: ComputeKind::ThermalEvaluate,
+                        host_buffer: Some(thermal_diagnostics),
+                    },
+                )
+                .buffer_access(cells, AccessTypes::COMPUTE_SHADER_STORAGE_READ)
+                .buffer_access(proposals, AccessTypes::COMPUTE_SHADER_STORAGE_WRITE)
+                .buffer_access(air_a, AccessTypes::COMPUTE_SHADER_STORAGE_READ)
+                .buffer_access(
+                    thermal_diagnostics,
+                    AccessTypes::COMPUTE_SHADER_STORAGE_READ
+                        | AccessTypes::COMPUTE_SHADER_STORAGE_WRITE,
+                )
+                .build();
+            activity_task_graph
+                .add_edge(activity_couple_node, activity_evaluate_node)
+                .map_err(|error| SimulationError::Create(error.to_string()))?;
+            let activity_sources_node = activity_task_graph
+                .create_task_node(
+                    "air sources and obstruction",
+                    QueueFamilyType::Compute,
+                    ComputeTask {
+                        pipeline: air_sources_pipeline,
+                        descriptor_set: air_sources_set,
+                        kind: ComputeKind::AirSources,
+                        host_buffer: None,
+                    },
+                )
+                .buffer_access(cells, AccessTypes::COMPUTE_SHADER_STORAGE_READ)
+                .buffer_access(proposals, AccessTypes::COMPUTE_SHADER_STORAGE_READ)
+                .buffer_access(air_a, AccessTypes::COMPUTE_SHADER_STORAGE_READ)
+                .buffer_access(air_b, AccessTypes::COMPUTE_SHADER_STORAGE_WRITE)
+                .buffer_access(obstruction_mask, AccessTypes::COMPUTE_SHADER_STORAGE_WRITE)
+                .build();
+            activity_task_graph
+                .add_edge(activity_evaluate_node, activity_sources_node)
+                .map_err(|error| SimulationError::Create(error.to_string()))?;
+            let activity_commit_node = activity_task_graph
+                .create_task_node(
+                    "thermal commit",
+                    QueueFamilyType::Compute,
+                    ComputeTask {
+                        pipeline: thermal_commit_pipeline,
+                        descriptor_set: thermal_commit_set,
+                        kind: ComputeKind::ThermalCommit,
+                        host_buffer: None,
+                    },
+                )
+                .buffer_access(cells, AccessTypes::COMPUTE_SHADER_STORAGE_WRITE)
+                .buffer_access(proposals, AccessTypes::COMPUTE_SHADER_STORAGE_READ)
+                .build();
+            activity_task_graph
+                .add_edge(activity_sources_node, activity_commit_node)
+                .map_err(|error| SimulationError::Create(error.to_string()))?;
+            let activity_pressure_node = activity_task_graph
+                .create_task_node(
+                    "air pressure",
+                    QueueFamilyType::Compute,
+                    ComputeTask {
+                        pipeline: air_pressure_pipeline,
+                        descriptor_set: air_pressure_set,
+                        kind: ComputeKind::AirPressure,
+                        host_buffer: None,
+                    },
+                )
+                .buffer_access(air_b, AccessTypes::COMPUTE_SHADER_STORAGE_READ)
+                .buffer_access(air_a, AccessTypes::COMPUTE_SHADER_STORAGE_WRITE)
+                .buffer_access(obstruction_mask, AccessTypes::COMPUTE_SHADER_STORAGE_READ)
+                .build();
+            activity_task_graph
+                .add_edge(activity_commit_node, activity_pressure_node)
+                .map_err(|error| SimulationError::Create(error.to_string()))?;
+            let activity_velocity_node = activity_task_graph
+                .create_task_node(
+                    "air velocity",
+                    QueueFamilyType::Compute,
+                    ComputeTask {
+                        pipeline: air_velocity_pipeline,
+                        descriptor_set: air_velocity_set,
+                        kind: ComputeKind::AirVelocity,
+                        host_buffer: None,
+                    },
+                )
+                .buffer_access(air_a, AccessTypes::COMPUTE_SHADER_STORAGE_READ)
+                .buffer_access(air_b, AccessTypes::COMPUTE_SHADER_STORAGE_WRITE)
+                .buffer_access(obstruction_mask, AccessTypes::COMPUTE_SHADER_STORAGE_READ)
+                .build();
+            activity_task_graph
+                .add_edge(activity_pressure_node, activity_velocity_node)
+                .map_err(|error| SimulationError::Create(error.to_string()))?;
+            let activity_transport_node = activity_task_graph
+                .create_task_node(
+                    "air transport",
+                    QueueFamilyType::Compute,
+                    ComputeTask {
+                        pipeline: air_transport_pipeline,
+                        descriptor_set: air_transport_set,
+                        kind: ComputeKind::AirTransport,
+                        host_buffer: None,
+                    },
+                )
+                .buffer_access(air_b, AccessTypes::COMPUTE_SHADER_STORAGE_READ)
+                .buffer_access(air_a, AccessTypes::COMPUTE_SHADER_STORAGE_WRITE)
+                .buffer_access(obstruction_mask, AccessTypes::COMPUTE_SHADER_STORAGE_READ)
+                .build();
+            activity_task_graph
+                .add_edge(activity_velocity_node, activity_transport_node)
+                .map_err(|error| SimulationError::Create(error.to_string()))?;
+            let activity_statistics_node = activity_task_graph
+                .create_task_node(
+                    "material statistics",
+                    QueueFamilyType::Compute,
+                    ComputeTask {
+                        pipeline: statistics_pipeline.clone(),
+                        descriptor_set: statistics_set.clone(),
+                        kind: ComputeKind::Statistics,
+                        host_buffer: Some(counters),
+                    },
+                )
+                .buffer_access(cells, AccessTypes::COMPUTE_SHADER_STORAGE_READ)
+                .buffer_access(
+                    counters,
+                    AccessTypes::COMPUTE_SHADER_STORAGE_READ
+                        | AccessTypes::COMPUTE_SHADER_STORAGE_WRITE,
+                )
+                .build();
+            activity_task_graph
+                .add_edge(activity_transport_node, activity_statistics_node)
+                .map_err(|error| SimulationError::Create(error.to_string()))?;
+            let activity_diagnostics_node = activity_task_graph
+                .create_task_node(
+                    "thermal diagnostics",
+                    QueueFamilyType::Compute,
+                    ComputeTask {
+                        pipeline: thermal_diagnostics_pipeline.clone(),
+                        descriptor_set: thermal_diagnostics_set.clone(),
+                        kind: ComputeKind::ThermalDiagnostics { reset: false },
+                        host_buffer: None,
+                    },
+                )
+                .buffer_access(cells, AccessTypes::COMPUTE_SHADER_STORAGE_READ)
+                .buffer_access(
+                    thermal_diagnostics,
+                    AccessTypes::COMPUTE_SHADER_STORAGE_READ
+                        | AccessTypes::COMPUTE_SHADER_STORAGE_WRITE,
+                )
+                .build();
+            activity_task_graph
+                .add_edge(activity_statistics_node, activity_diagnostics_node)
+                .map_err(|error| SimulationError::Create(error.to_string()))?;
+
+            // SAFETY: the 22-node chain extends the dense proof with four
+            // fully ordered activity nodes. Probe/base and halo/scheduled are
+            // complete unique-destination writes; reset writes the exact
+            // command before compact atomically appends at most one unique tile
+            // per scheduled flag. Compact happens-before every indirect
+            // command/list read. Each sparse color retains global canonical
+            // origins, disjoint writes, global randomness, and a radius-six
+            // dependency cone contained by the immutable one-tile halo. The
+            // unchanged dense tail retains every Phase 7 A/B/mask/proposal,
+            // diagnostic, host-flush, and linear hazard proof.
+            let compiled = unsafe {
+                activity_task_graph.compile(&CompileInfo {
+                    queues: &[context.queue()],
+                    present_queue: None,
+                    flight_id: context.flight(),
+                    ..Default::default()
+                })
+            }
+            .map_err(|error| SimulationError::Create(format!("{error:?}")))?;
+            Some(compiled)
+        } else {
+            None
+        };
 
         let mut edit_task_graph = TaskGraph::new(resources);
         edit_task_graph.add_host_buffer_access(edits, HostAccessType::Write);
@@ -1085,13 +1800,18 @@ impl GpuSimulation {
             air_a,
             air_b,
             obstruction_mask,
+            _activity_base: activity_base,
+            _activity_scheduled: activity_scheduled,
+            _compact_tiles: compact_tiles,
+            indirect_command,
             counters,
             thermal_diagnostics,
             transfer_readback,
             transfer_upload,
             air_transfer_readback,
             air_transfer_upload,
-            graph,
+            dense_graph,
+            activity_graph,
             edit_graph,
             world: SimulationWorld {
                 constants: SimPushConstants {
@@ -1101,10 +1821,18 @@ impl GpuSimulation {
                     ..Default::default()
                 },
                 edits: Vec::new(),
+                timestamp_pool,
+                timing_schedule: None,
             },
             cell_count,
             air_dimensions,
+            activity_dimensions,
             tick: 0,
+            requested_schedule: schedule,
+            force_dense_next_tick: false,
+            timestamp_valid_bits,
+            timestamp_period_ns,
+            telemetry_epoch: None,
             poisoned: Arc::new(AtomicBool::new(false)),
             #[cfg(test)]
             restore_failure_injection: RestoreFailureInjection::None,
@@ -1123,12 +1851,14 @@ impl GpuSimulation {
         };
         simulation.step(&initialize)?;
         simulation.tick = 0;
+        simulation.telemetry_epoch = None;
         Ok(simulation)
     }
 
     fn initialize_air(&self) -> Result<(), SimulationError> {
         use vulkano_taskgraph::command_buffer::FillBufferInfo;
 
+        let indirect_reset = IndirectDispatch::RESET;
         let gate = self.execution_gate.clone();
         let _execution = gate.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         self.resources
@@ -1136,9 +1866,11 @@ impl GpuSimulation {
             .wait_idle()
             .map_err(|error| SimulationError::FlightWait(error.to_string()))?;
         // SAFETY: construction has not exposed the simulation, the flight is
-        // idle, and all three complete fill writes name exact buffers from this
-        // Resources collection with TRANSFER_DST usage. Pinned TaskGraph tracks
-        // buffer fills at COPY/TRANSFER_WRITE (CLEAR is image-only there).
+        // idle, all three complete fill writes name exact buffers from this
+        // Resources collection with TRANSFER_DST usage, and the indirect reset
+        // is one aligned 12-byte in-bounds update to the exact same-device
+        // TRANSFER_DST allocation. Pinned TaskGraph tracks both operations at
+        // COPY/TRANSFER_WRITE (CLEAR is image-only there).
         unsafe {
             vulkano_taskgraph::execute(
                 &self.queue,
@@ -1159,6 +1891,10 @@ impl GpuSimulation {
                         dst_buffer: self.obstruction_mask,
                         ..Default::default()
                     });
+                    // SAFETY: the complete typed command write is declared
+                    // below and satisfies Vulkan's four-byte alignment and
+                    // 65,536-byte update limit.
+                    command_buffer.update_buffer(self.indirect_command, 0, &indirect_reset);
                     Ok(())
                 },
                 [],
@@ -1166,6 +1902,7 @@ impl GpuSimulation {
                     (self.air_a, AccessTypes::COPY_TRANSFER_WRITE),
                     (self.air_b, AccessTypes::COPY_TRANSFER_WRITE),
                     (self.obstruction_mask, AccessTypes::COPY_TRANSFER_WRITE),
+                    (self.indirect_command, AccessTypes::COPY_TRANSFER_WRITE),
                 ],
                 [],
             )
@@ -1182,13 +1919,23 @@ impl GpuSimulation {
         context: &GpuContext,
         snapshot: &Snapshot,
     ) -> Result<Self, SimulationError> {
-        let mut simulation = Self::new(
+        Self::from_snapshot_with_schedule(context, snapshot, SimulationSchedule::Dense)
+    }
+
+    /// Creates an explicitly scheduled allocation restored from a snapshot.
+    pub fn from_snapshot_with_schedule(
+        context: &GpuContext,
+        snapshot: &Snapshot,
+        schedule: SimulationSchedule,
+    ) -> Result<Self, SimulationError> {
+        let mut simulation = Self::new_with_schedule(
             context,
             SimulationConfig {
                 width: snapshot.width(),
                 height: snapshot.height(),
                 seed: snapshot.seed(),
             },
+            schedule,
         )?;
         simulation.restore_snapshot(snapshot)?;
         Ok(simulation)
@@ -1199,24 +1946,57 @@ impl GpuSimulation {
         self.ensure_usable()?;
         let gate = self.execution_gate.clone();
         let _execution = gate.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        self.resources
-            .flight(self.flight)
-            .wait(None)
-            .map_err(|error| SimulationError::FlightWait(error.to_string()))?;
+        if let Err(error) = self.resources.flight(self.flight).wait(None) {
+            self.telemetry_epoch = None;
+            self.mark_poisoned();
+            return Err(SimulationError::FlightWait(error.to_string()));
+        }
         let edits = edits.coalesced(self.cell_count);
         self.world.constants.tick = self.tick;
         self.world.constants.edit_count = edits.edits.len() as u32;
         self.world.edits = edits.edits;
-        let resource_map = ResourceMap::new(&self.graph)
-            .map_err(|error| SimulationError::Execute(error.to_string()))?;
+        let effective_schedule = if self.force_dense_next_tick {
+            SimulationSchedule::Dense
+        } else {
+            self.requested_schedule
+        };
+        self.world.timing_schedule = Some(effective_schedule);
+        let graph = match effective_schedule {
+            SimulationSchedule::Dense => &self.dense_graph,
+            SimulationSchedule::Activity => {
+                self.activity_graph
+                    .as_ref()
+                    .ok_or(SimulationError::ActivityDispatchLimit {
+                        requested: self.activity_dimensions.count,
+                        limit: self
+                            .queue
+                            .device()
+                            .physical_device()
+                            .properties()
+                            .max_compute_work_group_count[0],
+                    })?
+            }
+        };
+        let resource_map =
+            ResourceMap::new(graph).map_err(|error| SimulationError::Execute(error.to_string()))?;
         // SAFETY: this type exclusively owns the grid graph. The oldest flight
         // frame was waited above, the map is exhaustive, descriptor buffers are
         // the exact physical resources declared by every task, and no host grid
         // access occurs while the graph is executing. Every grid and proposal
         // conflict has a declared access and linear happens-before path.
-        unsafe { self.graph.execute(resource_map, &self.world, || {}) }
-            .map_err(|error| SimulationError::Execute(error.to_string()))?;
+        if let Err(error) = unsafe { graph.execute(resource_map, &self.world, || {}) } {
+            self.telemetry_epoch = None;
+            self.mark_poisoned();
+            return Err(SimulationError::Execute(error.to_string()));
+        }
         self.tick = self.tick.wrapping_add(1);
+        self.telemetry_epoch = Some(TelemetryEpoch::Pending(PendingTelemetry {
+            sample_tick: self.tick,
+            effective_schedule,
+        }));
+        if self.force_dense_next_tick {
+            self.force_dense_next_tick = false;
+        }
         Ok(())
     }
 
@@ -1225,22 +2005,29 @@ impl GpuSimulation {
         self.ensure_usable()?;
         let gate = self.execution_gate.clone();
         let _execution = gate.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        self.resources
-            .flight(self.flight)
-            .wait(None)
-            .map_err(|error| SimulationError::FlightWait(error.to_string()))?;
+        if let Err(error) = self.resources.flight(self.flight).wait(None) {
+            self.telemetry_epoch = None;
+            self.mark_poisoned();
+            return Err(SimulationError::FlightWait(error.to_string()));
+        }
         let edits = edits.coalesced(self.cell_count);
         self.world.constants.tick = self.tick;
         self.world.constants.edit_count = edits.edits.len() as u32;
         self.world.edits = edits.edits;
+        self.world.timing_schedule = None;
         let resource_map = ResourceMap::new(&self.edit_graph)
             .map_err(|error| SimulationError::Execute(error.to_string()))?;
         // SAFETY: the shared execution gate excludes all other graphs, the
         // oldest frame is waited, the physical map is exhaustive, descriptors
         // match declared IDs, and edit -> statistics -> diagnostics orders the
         // only grid hazard while leaving thermal state unchanged.
-        unsafe { self.edit_graph.execute(resource_map, &self.world, || {}) }
-            .map_err(|error| SimulationError::Execute(error.to_string()))
+        if let Err(error) = unsafe { self.edit_graph.execute(resource_map, &self.world, || {}) } {
+            self.telemetry_epoch = None;
+            self.mark_poisoned();
+            return Err(SimulationError::Execute(error.to_string()));
+        }
+        self.telemetry_epoch = None;
+        Ok(())
     }
 
     /// Captures a complete validated snapshot through an explicit staged transfer.
@@ -1271,10 +2058,11 @@ impl GpuSimulation {
         }
         let gate = self.execution_gate.clone();
         let _execution = gate.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        self.resources
-            .flight(self.flight)
-            .wait_idle()
-            .map_err(|error| SimulationError::FlightWait(error.to_string()))?;
+        if let Err(error) = self.resources.flight(self.flight).wait_idle() {
+            self.telemetry_epoch = None;
+            self.mark_poisoned();
+            return Err(SimulationError::FlightWait(error.to_string()));
+        }
         #[cfg(test)]
         if self.restore_failure_injection == RestoreFailureInjection::BeforeSubmission {
             self.restore_failure_injection = RestoreFailureInjection::None;
@@ -1357,18 +2145,21 @@ impl GpuSimulation {
             )
         };
         if let Err(error) = execute_result {
+            self.telemetry_epoch = None;
             self.mark_poisoned();
             return Err(SimulationError::Execute(error.to_string()));
         }
         #[cfg(test)]
         if self.restore_failure_injection == RestoreFailureInjection::AfterSubmission {
             self.restore_failure_injection = RestoreFailureInjection::None;
+            self.telemetry_epoch = None;
             self.mark_poisoned();
             return Err(SimulationError::Execute(
                 "injected post-submission restore failure".into(),
             ));
         }
         if let Err(error) = self.resources.flight(self.flight).wait_idle() {
+            self.telemetry_epoch = None;
             self.mark_poisoned();
             return Err(SimulationError::FlightWait(error.to_string()));
         }
@@ -1399,17 +2190,22 @@ impl GpuSimulation {
             )
         };
         if let Err(error) = diagnostics_result {
+            self.telemetry_epoch = None;
             self.mark_poisoned();
             return Err(SimulationError::Execute(error.to_string()));
         }
         if let Err(error) = self.resources.flight(self.flight).wait_idle() {
+            self.telemetry_epoch = None;
             self.mark_poisoned();
             return Err(SimulationError::FlightWait(error.to_string()));
         }
         self.world.constants.seed = snapshot.seed();
         self.world.constants.edit_count = 0;
         self.world.edits.clear();
+        self.world.timing_schedule = None;
         self.tick = snapshot.tick();
+        self.force_dense_next_tick = true;
+        self.telemetry_epoch = None;
         Ok(())
     }
 
@@ -1529,9 +2325,186 @@ impl GpuSimulation {
         self.tick
     }
 
+    /// Waits only for the currently submitted main simulation flight.
+    ///
+    /// This boundary does not read timestamps, counters, or activity state and
+    /// does not submit the post-timer telemetry host-read task. Benchmark code
+    /// uses it to stop blocking wall time at the exact end of GPU tick work,
+    /// then resolves [`Self::telemetry`] outside the measured interval.
+    pub fn wait_for_tick_completion(&mut self) -> Result<(), SimulationError> {
+        self.ensure_usable()?;
+        let gate = self.execution_gate.clone();
+        let _execution = gate.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Err(error) = self.resources.flight(self.flight).wait_idle() {
+            self.telemetry_epoch = None;
+            self.mark_poisoned();
+            return Err(SimulationError::FlightWait(error.to_string()));
+        }
+        Ok(())
+    }
+
+    /// Returns the requested schedule before restore-forced dense fallback.
+    pub const fn requested_schedule(&self) -> SimulationSchedule {
+        self.requested_schedule
+    }
+
+    /// Selects the schedule used by subsequent complete ticks.
+    ///
+    /// A successful restore still forces its first complete tick through Dense,
+    /// after which this requested mode resumes.
+    pub fn set_schedule(&mut self, schedule: SimulationSchedule) -> Result<(), SimulationError> {
+        if schedule == SimulationSchedule::Activity && self.activity_graph.is_none() {
+            return Err(SimulationError::ActivityDispatchLimit {
+                requested: self.activity_dimensions.count,
+                limit: self
+                    .queue
+                    .device()
+                    .physical_device()
+                    .properties()
+                    .max_compute_work_group_count[0],
+            });
+        }
+        self.requested_schedule = schedule;
+        Ok(())
+    }
+
+    /// Returns the checked fine activity-tile extent and element count.
+    pub const fn activity_dimensions(&self) -> ActivityDimensions {
+        self.activity_dimensions
+    }
+
     /// Returns the checked coarse atmospheric extent and element count.
     pub const fn air_dimensions(&self) -> AirDimensions {
         self.air_dimensions
+    }
+
+    /// Returns the latest coherent full-tick telemetry sample, if one exists.
+    ///
+    /// Construction, restore, and successful paused edit submissions expose no
+    /// sample. Resolving a pending sample waits the main flight, reads timestamp
+    /// results, then performs one symmetric post-timer TaskGraph host-read task
+    /// for counters and the indirect command.
+    pub fn telemetry(&mut self) -> Result<Option<Telemetry>, SimulationError> {
+        self.ensure_usable()?;
+        let pending = match self.telemetry_epoch.clone() {
+            None => return Ok(None),
+            Some(TelemetryEpoch::Ready(sample)) => return Ok(Some(sample)),
+            Some(TelemetryEpoch::Pending(pending)) => pending,
+        };
+
+        let gate = self.execution_gate.clone();
+        let _execution = gate.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Err(error) = self.resources.flight(self.flight).wait_idle() {
+            self.telemetry_epoch = None;
+            self.mark_poisoned();
+            return Err(SimulationError::FlightWait(error.to_string()));
+        }
+
+        let (gpu_tick_ticks, gpu_tick_ns, stages) = if let (Some(pool), Some(valid_bits)) =
+            (&self.world.timestamp_pool, self.timestamp_valid_bits)
+        {
+            let stage_order = stages_for_schedule(pending.effective_schedule);
+            let query_count = stage_order.len() as u32 + 1;
+            let mut raw = vec![0_u64; query_count as usize];
+            let available = pool
+                .get_results(0, query_count, &mut raw, QueryResultFlags::empty())
+                .map_err(|error| SimulationError::Execute(error.to_string()))?;
+            if !available {
+                return Err(SimulationError::Execute(
+                    "idle timestamp results unexpectedly unavailable".into(),
+                ));
+            }
+            let mask = timestamp_mask(valid_bits).ok_or_else(|| {
+                SimulationError::Create(format!(
+                    "invalid queue timestamp width {valid_bits}; expected 1..=64"
+                ))
+            })?;
+            let mut stage_timings = Vec::with_capacity(stage_order.len());
+            let mut stage_sum = 0_u64;
+            for (index, &stage) in stage_order.iter().enumerate() {
+                let duration_ticks = timestamp_delta(raw[index], raw[index + 1], mask);
+                stage_sum = stage_sum.wrapping_add(duration_ticks) & mask;
+                stage_timings.push(GpuStageTiming {
+                    stage,
+                    duration_ticks,
+                    nanoseconds: timestamp_nanoseconds(duration_ticks, self.timestamp_period_ns),
+                });
+            }
+            let full_ticks = timestamp_delta(raw[0], raw[raw.len() - 1], mask);
+            if stage_sum != full_ticks {
+                return Err(SimulationError::Execute(format!(
+                    "timestamp stage sum {stage_sum} does not match full tick {full_ticks}"
+                )));
+            }
+            (
+                Some(full_ticks),
+                Some(timestamp_nanoseconds(full_ticks, self.timestamp_period_ns)),
+                stage_timings,
+            )
+        } else {
+            (None, None, Vec::new())
+        };
+
+        let mut counters = DebugCounters::default();
+        let mut command = IndirectDispatch::default();
+        // SAFETY: the main flight is idle under the shared execution gate. Both
+        // complete typed allocations are host-visible random-access buffers and
+        // declared as the only accesses in this task. Pinned TaskGraph submits
+        // an otherwise-empty command buffer and invalidates noncoherent mapped
+        // ranges before these reads; the identical task executes for Dense and
+        // Activity and is waited below before telemetry returns.
+        unsafe {
+            vulkano_taskgraph::execute(
+                &self.queue,
+                &self.resources,
+                self.flight,
+                |_command_buffer, context| {
+                    counters = *context.read_buffer::<DebugCounters>(self.counters, ..);
+                    command = *context.read_buffer::<IndirectDispatch>(self.indirect_command, ..);
+                    Ok(())
+                },
+                [
+                    (self.counters, HostAccessType::Read),
+                    (self.indirect_command, HostAccessType::Read),
+                ],
+                [],
+                [],
+            )
+        }
+        .map_err(|error| SimulationError::Execute(error.to_string()))?;
+        if let Err(error) = self.resources.flight(self.flight).wait_idle() {
+            self.telemetry_epoch = None;
+            self.mark_poisoned();
+            return Err(SimulationError::FlightWait(error.to_string()));
+        }
+        if command.group_count_y != 1
+            || command.group_count_z != 1
+            || command.group_count_x > self.activity_dimensions.count
+        {
+            self.telemetry_epoch = None;
+            self.mark_poisoned();
+            return Err(SimulationError::Execute(format!(
+                "invalid indirect command [{}, {}, {}] for {} tiles",
+                command.group_count_x,
+                command.group_count_y,
+                command.group_count_z,
+                self.activity_dimensions.count
+            )));
+        }
+
+        let sample = Telemetry {
+            sample_tick: pending.sample_tick,
+            effective_schedule: pending.effective_schedule,
+            gpu_tick_ticks,
+            gpu_tick_ns,
+            occupied_cell_count: counters.occupied_cells(),
+            scheduled_tile_count: (pending.effective_schedule == SimulationSchedule::Activity)
+                .then_some(command.group_count_x),
+            total_tile_count: self.activity_dimensions.count,
+            stages,
+        };
+        self.telemetry_epoch = Some(TelemetryEpoch::Ready(sample.clone()));
+        Ok(Some(sample))
     }
 
     /// Waits for the statistics pass and returns the latest compact counters.
@@ -1737,6 +2710,106 @@ impl GpuSimulation {
     }
 
     #[cfg(test)]
+    fn read_buffer_for_test<T>(
+        &self,
+        source: Id<Buffer>,
+        element_count: u32,
+    ) -> Result<Vec<T>, SimulationError>
+    where
+        T: vulkano::buffer::BufferContents + Copy,
+    {
+        let byte_len = u64::from(element_count)
+            .checked_mul(size_of::<T>() as u64)
+            .ok_or_else(|| SimulationError::Create("test readback byte size overflow".into()))?;
+        let gate = self.execution_gate.clone();
+        let _execution = gate.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        self.resources
+            .flight(self.flight)
+            .wait_idle()
+            .map_err(|error| SimulationError::FlightWait(error.to_string()))?;
+        let regions = [vulkano_taskgraph::command_buffer::BufferCopy {
+            size: byte_len,
+            ..Default::default()
+        }];
+        // SAFETY: test-only source allocations include TRANSFER_SRC, the shared
+        // Cell staging allocation is host-visible TRANSFER_DST and at least as
+        // large as every proposal, air, mask, or tile payload, and the explicit
+        // complete typed byte range is declared and in bounds under the gate.
+        unsafe {
+            vulkano_taskgraph::execute(
+                &self.queue,
+                &self.resources,
+                self.flight,
+                |command_buffer, _context| {
+                    command_buffer.copy_buffer(
+                        &vulkano_taskgraph::command_buffer::CopyBufferInfo {
+                            src_buffer: source,
+                            dst_buffer: self.transfer_readback,
+                            regions: &regions,
+                            ..Default::default()
+                        },
+                    );
+                    Ok(())
+                },
+                [],
+                [
+                    (source, AccessTypes::COPY_TRANSFER_READ),
+                    (self.transfer_readback, AccessTypes::COPY_TRANSFER_WRITE),
+                ],
+                [],
+            )
+        }
+        .map_err(|error| SimulationError::Execute(error.to_string()))?;
+        self.resources
+            .flight(self.flight)
+            .wait_idle()
+            .map_err(|error| SimulationError::FlightWait(error.to_string()))?;
+        let mut output = Vec::new();
+        // SAFETY: the copy is complete, T is a valid BufferContents view of the
+        // exact aligned range, and the only complete host read is declared.
+        unsafe {
+            vulkano_taskgraph::execute(
+                &self.queue,
+                &self.resources,
+                self.flight,
+                |_command_buffer, context| {
+                    output = context
+                        .read_buffer::<[T]>(self.transfer_readback, ..byte_len)
+                        .to_vec();
+                    Ok(())
+                },
+                [(self.transfer_readback, HostAccessType::Read)],
+                [],
+                [],
+            )
+        }
+        .map_err(|error| SimulationError::Execute(error.to_string()))?;
+        self.resources
+            .flight(self.flight)
+            .wait_idle()
+            .map_err(|error| SimulationError::FlightWait(error.to_string()))?;
+        Ok(output)
+    }
+
+    #[cfg(test)]
+    fn readback_phase_eight_scratch_for_test(
+        &self,
+    ) -> Result<PhaseEightScratchReadback, SimulationError> {
+        Ok(PhaseEightScratchReadback {
+            proposals: self.read_buffer_for_test(self._proposals, self.cell_count)?,
+            air_b: self.read_buffer_for_test(self.air_b, self.air_dimensions.count)?,
+            obstruction: self
+                .read_buffer_for_test(self.obstruction_mask, self.air_dimensions.count)?,
+            base_activity: self
+                .read_buffer_for_test(self._activity_base, self.activity_dimensions.count)?,
+            scheduled_activity: self
+                .read_buffer_for_test(self._activity_scheduled, self.activity_dimensions.count)?,
+            compact_tiles: self
+                .read_buffer_for_test(self._compact_tiles, self.activity_dimensions.count)?,
+        })
+    }
+
+    #[cfg(test)]
     fn overwrite_cells_for_test(&self, cells: &[Cell]) -> Result<(), SimulationError> {
         self.ensure_usable()?;
         use vulkano_taskgraph::command_buffer::CopyBufferInfo;
@@ -1912,6 +2985,22 @@ fn counters_for_cells(cells: &[Cell]) -> DebugCounters {
     counters
 }
 
+fn timestamp_mask(valid_bits: u32) -> Option<u64> {
+    match valid_bits {
+        1..=63 => Some((1_u64 << valid_bits) - 1),
+        64 => Some(u64::MAX),
+        _ => None,
+    }
+}
+
+fn timestamp_delta(start: u64, end: u64, mask: u64) -> u64 {
+    end.wrapping_sub(start) & mask
+}
+
+fn timestamp_nanoseconds(ticks: u64, period_ns: f32) -> u64 {
+    ((ticks as f64) * f64::from(period_ns)).round() as u64
+}
+
 fn create_compute_pipeline(
     context: &GpuContext,
     module: &Arc<vulkano::shader::ShaderModule>,
@@ -1936,11 +3025,143 @@ enum ComputeKind {
     Edits,
     Matter(u32),
     ThermalPair(u32),
+    ActivityProbe,
+    ActivityHalo,
+    ActivityCompact,
+    SparseMatter {
+        partition: u32,
+        command: Id<Buffer>,
+        tile_count: u32,
+    },
+    SparseThermalPair {
+        partition: u32,
+        command: Id<Buffer>,
+        tile_count: u32,
+    },
     ThermalEvaluate,
     ThermalCommit,
-    Air,
+    CellAmbientCoupling,
+    AirSources,
+    AirPressure,
+    AirVelocity,
+    AirTransport,
     Statistics,
-    ThermalDiagnostics { reset: bool },
+    ThermalDiagnostics {
+        reset: bool,
+    },
+}
+
+impl ComputeKind {
+    fn stage(self) -> SimulationStage {
+        match self {
+            Self::Edits => SimulationStage::ApplyEdits,
+            Self::Matter(0) | Self::SparseMatter { partition: 0, .. } => SimulationStage::MatterP0,
+            Self::Matter(1) | Self::SparseMatter { partition: 1, .. } => SimulationStage::MatterP1,
+            Self::Matter(2) | Self::SparseMatter { partition: 2, .. } => SimulationStage::MatterP2,
+            Self::Matter(3) | Self::SparseMatter { partition: 3, .. } => SimulationStage::MatterP3,
+            Self::ThermalPair(0) | Self::SparseThermalPair { partition: 0, .. } => {
+                SimulationStage::HeatH0
+            }
+            Self::ThermalPair(1) | Self::SparseThermalPair { partition: 1, .. } => {
+                SimulationStage::HeatH1
+            }
+            Self::ThermalPair(2) | Self::SparseThermalPair { partition: 2, .. } => {
+                SimulationStage::HeatV0
+            }
+            Self::ThermalPair(3) | Self::SparseThermalPair { partition: 3, .. } => {
+                SimulationStage::HeatV1
+            }
+            Self::Matter(_)
+            | Self::ThermalPair(_)
+            | Self::SparseMatter { .. }
+            | Self::SparseThermalPair { .. } => {
+                unreachable!("graph construction restricts fine colors to 0..4")
+            }
+            Self::ActivityProbe => SimulationStage::ActivityProbe,
+            Self::ActivityHalo => SimulationStage::ActivityHalo,
+            Self::ActivityCompact => SimulationStage::ActivityCompact,
+            Self::CellAmbientCoupling => SimulationStage::CellAmbientCoupling,
+            Self::ThermalEvaluate => SimulationStage::ThermalEvaluate,
+            Self::AirSources => SimulationStage::AirSources,
+            Self::ThermalCommit => SimulationStage::ThermalCommit,
+            Self::AirPressure => SimulationStage::AirPressure,
+            Self::AirVelocity => SimulationStage::AirVelocity,
+            Self::AirTransport => SimulationStage::AirTransport,
+            Self::Statistics => SimulationStage::MaterialStatistics,
+            Self::ThermalDiagnostics { .. } => SimulationStage::ThermalDiagnostics,
+        }
+    }
+}
+
+fn stages_for_schedule(schedule: SimulationSchedule) -> &'static [SimulationStage] {
+    match schedule {
+        SimulationSchedule::Dense => &DENSE_STAGES,
+        SimulationSchedule::Activity => &ACTIVITY_STAGES,
+    }
+}
+
+fn stage_timing_indices(
+    schedule: SimulationSchedule,
+    stage: SimulationStage,
+) -> Option<(u32, u32)> {
+    let stages = stages_for_schedule(schedule);
+    stages
+        .iter()
+        .position(|&candidate| candidate == stage)
+        .map(|index| (index as u32 + 1, stages.len() as u32 + 1))
+}
+
+unsafe fn begin_stage_timing(
+    command_buffer: &mut RecordingCommandBuffer<'_>,
+    world: &SimulationWorld,
+    stage: SimulationStage,
+) {
+    let (Some(pool), Some(schedule)) = (&world.timestamp_pool, world.timing_schedule) else {
+        return;
+    };
+    let Some((end_query, query_count)) = stage_timing_indices(schedule, stage) else {
+        return;
+    };
+    if end_query == 1 {
+        // SAFETY: the private same-device timestamp pool has 23 slots, the
+        // schedule uses exactly 19 or 23, and Flight(1) plus the execution gate
+        // excludes query reuse, result reads, and destruction. This first task
+        // command-resets the full used range before any timestamp write.
+        unsafe {
+            command_buffer
+                .as_raw()
+                .reset_query_pool(pool, 0, query_count)
+        };
+        // SAFETY: slot zero is reset, in range, and written by the retained
+        // graphics/compute queue whose family reports timestamp bits.
+        unsafe {
+            command_buffer
+                .as_raw()
+                .write_timestamp(pool, 0, PipelineStage::AllCommands)
+        };
+    }
+}
+
+unsafe fn end_stage_timing(
+    command_buffer: &mut RecordingCommandBuffer<'_>,
+    world: &SimulationWorld,
+    stage: SimulationStage,
+) {
+    let (Some(pool), Some(schedule)) = (&world.timestamp_pool, world.timing_schedule) else {
+        return;
+    };
+    let Some((end_query, query_count)) = stage_timing_indices(schedule, stage) else {
+        return;
+    };
+    debug_assert!(end_query < query_count && query_count <= ACTIVITY_QUERY_COUNT);
+    // SAFETY: every graph stage owns one unique reset, in-range boundary slot;
+    // the linear edge chain orders the AllCommands writes, and the private pool
+    // cannot be read or reset concurrently under the gate and Flight(1).
+    unsafe {
+        command_buffer
+            .as_raw()
+            .write_timestamp(pool, end_query, PipelineStage::AllCommands)
+    };
 }
 
 struct ComputeTask {
@@ -1960,6 +3181,15 @@ impl Task for ComputeTask {
         world: &Self::World,
     ) -> TaskResult {
         let mut constants = world.constants;
+        let stage = self.kind.stage();
+        // SAFETY: full graphs assign this task's stable stage exactly once;
+        // edit-only execution disables timing in `SimulationWorld`.
+        unsafe { begin_stage_timing(command_buffer, world, stage) };
+        let tile_count = constants
+            .width
+            .div_ceil(sand_shared::ACTIVITY_TILE_SIZE)
+            .checked_mul(constants.height.div_ceil(sand_shared::ACTIVITY_TILE_SIZE))
+            .expect("validated activity tile count");
         let groups = match self.kind {
             ComputeKind::Edits => [constants.edit_count.div_ceil(64), 1, 1],
             ComputeKind::Matter(partition) => {
@@ -1986,19 +3216,42 @@ impl Task for ComputeTask {
                     ]
                 }
             }
+            ComputeKind::ActivityProbe
+            | ComputeKind::ActivityHalo
+            | ComputeKind::ActivityCompact => [tile_count.div_ceil(64), 1, 1],
+            ComputeKind::SparseMatter {
+                partition,
+                tile_count: expected_tile_count,
+                ..
+            }
+            | ComputeKind::SparseThermalPair {
+                partition,
+                tile_count: expected_tile_count,
+                ..
+            } => {
+                constants.partition = partition;
+                debug_assert_eq!(tile_count, expected_tile_count);
+                [1, 1, 1]
+            }
             ComputeKind::ThermalEvaluate
             | ComputeKind::ThermalCommit
             | ComputeKind::Statistics
             | ComputeKind::ThermalDiagnostics { .. } => {
                 [(constants.width * constants.height).div_ceil(64), 1, 1]
             }
-            ComputeKind::Air => [
+            ComputeKind::CellAmbientCoupling
+            | ComputeKind::AirSources
+            | ComputeKind::AirPressure
+            | ComputeKind::AirVelocity
+            | ComputeKind::AirTransport => [
                 constants.width.div_ceil(32),
                 constants.height.div_ceil(32),
                 1,
             ],
         };
         if groups[0] == 0 || groups[1] == 0 {
+            // SAFETY: even a zero-work task owns and closes its unique boundary.
+            unsafe { end_stage_timing(command_buffer, world, stage) };
             return Ok(());
         }
         if matches!(self.kind, ComputeKind::Edits) {
@@ -2033,9 +3286,69 @@ impl Task for ComputeTask {
                 &[],
             )
         };
-        // SAFETY: group counts are finite ceil-divisions of u32 dimensions and
-        // each shader bounds-checks every global invocation before access.
-        unsafe { command_buffer.dispatch(groups) };
+        match self.kind {
+            ComputeKind::SparseMatter {
+                command,
+                tile_count: expected_tile_count,
+                ..
+            }
+            | ComputeKind::SparseThermalPair {
+                command,
+                tile_count: expected_tile_count,
+                ..
+            } => {
+                // SAFETY: `command` is the exact 12-byte same-device buffer in
+                // this node's declared INDIRECT_COMMAND_READ access set. It has
+                // STORAGE, INDIRECT, and TRANSFER_DST usage at aligned offset
+                // zero. The reset -> compact -> consumer edge chain initializes
+                // `{x, 1, 1}` and makes it visible, while compaction appends one
+                // unique in-range tile per set mask and proves
+                // `x <= expected_tile_count <= max groups[0]`. The descriptor's
+                // compact prefix therefore contains exactly x valid tiles;
+                // shader bounds checks and canonical global origins contain all
+                // Cell/A accesses. Pipelines, descriptors, and push constants
+                // are reflected from this task's exact sparse entry point.
+                debug_assert!(expected_tile_count != 0);
+                unsafe { command_buffer.dispatch_indirect(command, 0) };
+            }
+            _ => {
+                // SAFETY: group counts are finite ceil-divisions of validated
+                // dimensions and each shader bounds-checks every invocation.
+                unsafe { command_buffer.dispatch(groups) };
+            }
+        }
+        // SAFETY: the timestamp follows every command recorded by this stage
+        // and uses the unique boundary selected from the active graph order.
+        unsafe { end_stage_timing(command_buffer, world, stage) };
+        Ok(())
+    }
+}
+
+struct IndirectResetTask {
+    command: Id<Buffer>,
+}
+
+impl Task for IndirectResetTask {
+    type World = SimulationWorld;
+
+    unsafe fn execute(
+        &self,
+        command_buffer: &mut RecordingCommandBuffer<'_>,
+        _context: &mut TaskContext<'_>,
+        world: &Self::World,
+    ) -> TaskResult {
+        let reset = IndirectDispatch::RESET;
+        // SAFETY: the activity graph assigns the reset stage one unique query
+        // boundary; edit-only and dense graphs never execute this task.
+        unsafe { begin_stage_timing(command_buffer, world, SimulationStage::IndirectReset) };
+        // SAFETY: this task executes on the retained compute/transfer-capable
+        // same-device queue outside a render pass. `command` is its exact
+        // declared TRANSFER_DST allocation; offset zero is four-aligned and the
+        // nonzero 12-byte repr(C) update lies in bounds and below Vulkan's
+        // 65,536-byte command-update limit.
+        unsafe { command_buffer.update_buffer(self.command, 0, &reset) };
+        // SAFETY: this closes the reset task after its transfer update.
+        unsafe { end_stage_timing(command_buffer, world, SimulationStage::IndirectReset) };
         Ok(())
     }
 }
@@ -2054,8 +3367,17 @@ impl ComputeTask {
                 .expect("host-writing task always carries its mapped buffer"),
             ComputeKind::Matter(_)
             | ComputeKind::ThermalPair(_)
+            | ComputeKind::ActivityProbe
+            | ComputeKind::ActivityHalo
+            | ComputeKind::ActivityCompact
+            | ComputeKind::SparseMatter { .. }
+            | ComputeKind::SparseThermalPair { .. }
             | ComputeKind::ThermalCommit
-            | ComputeKind::Air
+            | ComputeKind::CellAmbientCoupling
+            | ComputeKind::AirSources
+            | ComputeKind::AirPressure
+            | ComputeKind::AirVelocity
+            | ComputeKind::AirTransport
             | ComputeKind::ThermalDiagnostics { reset: false } => {
                 unreachable!("non-resetting compute tasks do not map host buffers")
             }
@@ -2072,6 +3394,54 @@ mod tests {
     use sand_shared::MaterialId;
 
     #[test]
+    fn phase_eight_stage_boundaries_and_timestamp_math_are_exact() {
+        assert_eq!(DENSE_STAGES.len(), 18);
+        assert_eq!(ACTIVITY_STAGES.len(), 22);
+        assert_eq!(DENSE_STAGES[0], SimulationStage::ApplyEdits);
+        assert_eq!(ACTIVITY_STAGES[1], SimulationStage::ActivityProbe);
+        assert_eq!(ACTIVITY_STAGES[4], SimulationStage::ActivityCompact);
+        assert_eq!(
+            *DENSE_STAGES.last().unwrap(),
+            SimulationStage::ThermalDiagnostics
+        );
+        assert_eq!(
+            *ACTIVITY_STAGES.last().unwrap(),
+            SimulationStage::ThermalDiagnostics
+        );
+        for (schedule, stages) in [
+            (SimulationSchedule::Dense, DENSE_STAGES.as_slice()),
+            (SimulationSchedule::Activity, ACTIVITY_STAGES.as_slice()),
+        ] {
+            for (index, &stage) in stages.iter().enumerate() {
+                assert_eq!(
+                    stage_timing_indices(schedule, stage),
+                    Some((index as u32 + 1, stages.len() as u32 + 1))
+                );
+            }
+        }
+
+        assert_eq!(timestamp_mask(0), None);
+        assert_eq!(timestamp_mask(8), Some(0xff));
+        assert_eq!(timestamp_mask(64), Some(u64::MAX));
+        assert_eq!(timestamp_mask(65), None);
+        assert_eq!(timestamp_delta(250, 3, 0xff), 9);
+        assert_eq!(
+            timestamp_delta(u64::MAX - 2, 4, u64::MAX),
+            7,
+            "64-bit wrapping subtraction must not shift by 64"
+        );
+
+        let stage_ticks = [1_u64, 2, 3, 5, 8, 13, 21];
+        let period = 10.019_f32;
+        let rounded_stage_sum = stage_ticks
+            .iter()
+            .map(|&ticks| timestamp_nanoseconds(ticks, period))
+            .sum::<u64>();
+        let rounded_full = timestamp_nanoseconds(stage_ticks.iter().sum(), period);
+        assert!(rounded_stage_sum.abs_diff(rounded_full) <= stage_ticks.len() as u64);
+    }
+
+    #[test]
     fn gpu_matches_independent_scalar_exit_scenarios() {
         if std::env::var_os("SAND_GPU_TESTS").is_none() {
             eprintln!("skipping Vulkan integration test; set SAND_GPU_TESTS=1 to run it");
@@ -2084,6 +3454,7 @@ mod tests {
         snapshot_inspector_and_paused_edits_round_trip();
         phase_six_custom_gpu_acceptance();
         phase_seven_custom_gpu_acceptance();
+        phase_eight_activity_gpu_equivalence_and_telemetry();
 
         for (name, width, height, cells, ticks) in scenarios() {
             let context = GpuContext::headless(super::super::GpuContextConfig {
@@ -2097,6 +3468,9 @@ mod tests {
                 seed: 17,
             };
             let mut gpu = GpuSimulation::new(&context, config).expect("GPU simulation");
+            let mut activity_gpu =
+                GpuSimulation::new_with_schedule(&context, config, SimulationSchedule::Activity)
+                    .expect("activity GPU simulation");
             let mut cpu = World::new(width, height).expect("CPU world");
             let initial = EditBatch {
                 edits: cells
@@ -2121,14 +3495,43 @@ mod tests {
             for tick in 0..ticks {
                 gpu.step(if tick == 0 { &initial } else { &no_edits })
                     .expect("GPU tick");
+                activity_gpu
+                    .step(if tick == 0 { &initial } else { &no_edits })
+                    .expect("activity GPU tick");
                 cpu.tick_phase_seven(tick, 17);
                 let tick_name = format!("{name} at tick {tick}");
                 let gpu_cells = gpu.readback_for_test().expect("per-tick cell readback");
                 assert_cells_match(&tick_name, &gpu_cells, cpu.cells());
+                let activity_cells = activity_gpu
+                    .readback_for_test()
+                    .expect("per-tick activity cell readback");
+                assert_cells_bits_match(
+                    &format!("{tick_name} dense/activity"),
+                    &gpu_cells,
+                    &activity_cells,
+                );
+                assert_cells_match(
+                    &format!("{tick_name} activity"),
+                    &activity_cells,
+                    cpu.cells(),
+                );
                 let gpu_air = gpu
                     .readback_air_for_test()
                     .expect("per-tick canonical-air readback");
                 assert_air_matches(&tick_name, &gpu_air, cpu.air_cells());
+                let activity_air = activity_gpu
+                    .readback_air_for_test()
+                    .expect("per-tick activity canonical-air readback");
+                assert_air_bits_match(
+                    &format!("{tick_name} dense/activity air"),
+                    &gpu_air,
+                    &activity_air,
+                );
+                assert_air_matches(
+                    &format!("{tick_name} activity air"),
+                    &activity_air,
+                    cpu.air_cells(),
+                );
             }
             let gpu_cells = gpu.readback_for_test().expect("readback");
             assert_cells_match(name, &gpu_cells, cpu.cells());
@@ -2137,15 +3540,233 @@ mod tests {
                 gpu.debug_counters().expect("debug counters"),
                 cpu.cells(),
             );
+            assert_counters(
+                &format!("{name} activity"),
+                activity_gpu
+                    .debug_counters()
+                    .expect("activity debug counters"),
+                cpu.cells(),
+            );
             let thermal_diagnostics = gpu
                 .thermal_diagnostics()
                 .expect("thermal diagnostics readback");
             assert_current_thermal_counts(name, thermal_diagnostics, cpu.cells());
+            let activity_diagnostics = activity_gpu
+                .thermal_diagnostics()
+                .expect("activity thermal diagnostics readback");
+            assert_eq!(activity_diagnostics, thermal_diagnostics);
             if !name.starts_with("phase6 ") {
                 assert_conserved(name, &cells, cpu.cells());
             }
             assert_phase_four_semantics(name, width, height, cpu.cells());
             assert_phase_six_semantics(name, &cells, cpu.cells());
+        }
+    }
+
+    fn phase_eight_activity_gpu_equivalence_and_telemetry() {
+        let context = GpuContext::headless(super::super::GpuContextConfig {
+            validation: true,
+            ..Default::default()
+        })
+        .expect("Phase 8 activity GPU context");
+        for (width, height, seed) in [
+            (1_u32, 33_u32, 0xa11c_0001_u32),
+            (2, 31, 0xa11c_0002),
+            (15, 17, 0xa11c_0003),
+            (16, 16, 0xa11c_0004),
+            (17, 15, 0xa11c_0005),
+            (31, 2, 0xa11c_0006),
+            (32, 33, 0xa11c_0007),
+            (33, 32, 0xa11c_0008),
+            (3, 29, 0xa11c_0009),
+            (7, 18, 0xa11c_000a),
+            (18, 7, 0xa11c_000b),
+            (23, 33, 0xa11c_000c),
+            (33, 23, 0xa11c_000d),
+            (30, 31, 0xa11c_000e),
+            (31, 30, 0xa11c_000f),
+            (17, 17, 0xa11c_0010),
+        ] {
+            let config = SimulationConfig {
+                width,
+                height,
+                seed,
+            };
+            let mut dense = GpuSimulation::new(&context, config).expect("dense Phase 8 world");
+            let mut activity =
+                GpuSimulation::new_with_schedule(&context, config, SimulationSchedule::Activity)
+                    .expect("activity Phase 8 world");
+            assert_eq!(dense.telemetry().unwrap(), None);
+            assert_eq!(activity.telemetry().unwrap(), None);
+
+            let cells = (0..width * height)
+                .map(|index| {
+                    let hash = sand_shared::counter_hash(index ^ seed);
+                    let material_id = if hash & 3 == 0 { 0 } else { 1 + hash % 12 };
+                    let mut cell = sand_shared::default_cell_for_material_id(material_id);
+                    cell.flags_lifetime |= (hash & 0x1fff) << 16;
+                    if material_id != MaterialId::Wall as u32 {
+                        cell.aux = sand_shared::counter_hash(hash ^ 0x9e37_79b9);
+                    }
+                    cell
+                })
+                .collect::<Vec<_>>();
+            dense
+                .overwrite_cells_for_test(&cells)
+                .expect("dense fixture upload");
+            activity
+                .overwrite_cells_for_test(&cells)
+                .expect("activity fixture upload");
+            let mut dense_reference = reference_world(width, height, &cells);
+            let mut activity_reference = reference_world(width, height, &cells);
+
+            for tick in 0..8 {
+                dense.step(&EditBatch::default()).expect("dense tick");
+                activity.step(&EditBatch::default()).expect("activity tick");
+                dense_reference.tick_phase_seven(tick, seed);
+                let plan = activity_reference.tick_phase_eight_activity(tick, seed);
+                let name = format!("Phase 8 {width}x{height} seed {seed:#x} tick {tick}");
+                assert_cells_match(&name, dense_reference.cells(), activity_reference.cells());
+                assert_air_bits_match(
+                    &format!("{name} reference air"),
+                    dense_reference.air_cells(),
+                    activity_reference.air_cells(),
+                );
+                let dense_cells = dense.readback_for_test().expect("dense Cell readback");
+                let activity_cells = activity
+                    .readback_for_test()
+                    .expect("activity Cell readback");
+                assert_cells_bits_match(
+                    &format!("{name} dense/activity"),
+                    &dense_cells,
+                    &activity_cells,
+                );
+                assert_cells_match(
+                    &format!("{name} dense"),
+                    &dense_cells,
+                    dense_reference.cells(),
+                );
+                assert_cells_match(
+                    &format!("{name} activity"),
+                    &activity_cells,
+                    activity_reference.cells(),
+                );
+                assert_air_bits_match(
+                    &format!("{name} GPU air"),
+                    &dense.readback_air_for_test().expect("dense air readback"),
+                    &activity
+                        .readback_air_for_test()
+                        .expect("activity air readback"),
+                );
+
+                let dense_telemetry = dense.telemetry().unwrap().unwrap();
+                assert_eq!(dense_telemetry.sample_tick, tick + 1);
+                assert_eq!(
+                    dense_telemetry.effective_schedule,
+                    SimulationSchedule::Dense
+                );
+                assert_eq!(dense_telemetry.scheduled_tile_count, None);
+                let activity_telemetry = activity.telemetry().unwrap().unwrap();
+                assert_eq!(activity_telemetry.sample_tick, tick + 1);
+                assert_eq!(
+                    activity_telemetry.effective_schedule,
+                    SimulationSchedule::Activity
+                );
+                assert_eq!(
+                    activity_telemetry.scheduled_tile_count,
+                    Some(plan.compact_tiles().len() as u32)
+                );
+                assert_eq!(
+                    activity_telemetry.total_tile_count,
+                    plan.tile_width() * plan.tile_height()
+                );
+                let dense_scratch = dense
+                    .readback_phase_eight_scratch_for_test()
+                    .expect("dense scratch readback");
+                let activity_scratch = activity
+                    .readback_phase_eight_scratch_for_test()
+                    .expect("activity scratch readback");
+                assert_cells_bits_match(
+                    &format!("{name} proposals"),
+                    &dense_scratch.proposals,
+                    &activity_scratch.proposals,
+                );
+                assert_air_bits_match(
+                    &format!("{name} scratch B"),
+                    &dense_scratch.air_b,
+                    &activity_scratch.air_b,
+                );
+                assert_eq!(
+                    dense_scratch.obstruction, activity_scratch.obstruction,
+                    "{name} obstruction scratch"
+                );
+                assert_eq!(
+                    activity_scratch
+                        .base_activity
+                        .iter()
+                        .map(|seed| seed.value)
+                        .collect::<Vec<_>>(),
+                    plan.base_mask(),
+                    "{name} base activity"
+                );
+                assert_eq!(
+                    activity_scratch
+                        .scheduled_activity
+                        .iter()
+                        .map(|mask| mask.value)
+                        .collect::<Vec<_>>(),
+                    plan.scheduled_mask(),
+                    "{name} scheduled activity"
+                );
+                let compact_count = activity_telemetry.scheduled_tile_count.unwrap() as usize;
+                let mut compact_set = activity_scratch.compact_tiles[..compact_count]
+                    .iter()
+                    .map(|tile| tile.tile_index)
+                    .collect::<Vec<_>>();
+                compact_set.sort_unstable();
+                assert_eq!(compact_set, plan.compact_tiles(), "{name} compact set");
+                assert_eq!(
+                    dense.debug_counters().unwrap(),
+                    activity.debug_counters().unwrap(),
+                    "{name} counters"
+                );
+                assert_eq!(
+                    dense.thermal_diagnostics().unwrap(),
+                    activity.thermal_diagnostics().unwrap(),
+                    "{name} thermal diagnostics"
+                );
+                if dense_telemetry.gpu_tick_ticks.is_some() {
+                    assert_eq!(dense_telemetry.stages.len(), DENSE_STAGES.len());
+                    assert_eq!(activity_telemetry.stages.len(), ACTIVITY_STAGES.len());
+                } else {
+                    assert!(dense_telemetry.stages.is_empty());
+                    assert!(activity_telemetry.stages.is_empty());
+                }
+            }
+
+            activity
+                .apply_edits(&EditBatch::default())
+                .expect("paused telemetry invalidation");
+            assert_eq!(activity.telemetry().unwrap(), None);
+            let snapshot = activity.snapshot().expect("activity snapshot");
+            activity
+                .restore_snapshot(&snapshot)
+                .expect("activity restore");
+            assert_eq!(activity.telemetry().unwrap(), None);
+            activity
+                .step(&EditBatch::default())
+                .expect("forced dense tick");
+            assert_eq!(
+                activity.telemetry().unwrap().unwrap().effective_schedule,
+                SimulationSchedule::Dense
+            );
+            activity
+                .step(&EditBatch::default())
+                .expect("resumed activity tick");
+            assert_eq!(
+                activity.telemetry().unwrap().unwrap().effective_schedule,
+                SimulationSchedule::Activity
+            );
         }
     }
 
@@ -2746,6 +4367,7 @@ mod tests {
         let before = pre_submission.snapshot().expect("pre-failure snapshot");
         let before_counters = pre_submission.debug_counters().unwrap();
         let before_diagnostics = pre_submission.thermal_diagnostics().unwrap();
+        let before_telemetry = pre_submission.telemetry().unwrap();
         let before_tick = pre_submission.tick_count();
         pre_submission.inject_restore_failure_for_test(RestoreFailureInjection::BeforeSubmission);
         assert!(matches!(
@@ -2759,6 +4381,7 @@ mod tests {
             pre_submission.thermal_diagnostics().unwrap(),
             before_diagnostics,
         );
+        assert_eq!(pre_submission.telemetry().unwrap(), before_telemetry);
         assert!(
             !pre_submission
                 .render_source()
@@ -2808,6 +4431,10 @@ mod tests {
         ));
         assert!(matches!(
             post_submission.thermal_diagnostics(),
+            Err(SimulationError::Poisoned)
+        ));
+        assert!(matches!(
+            post_submission.telemetry(),
             Err(SimulationError::Poisoned)
         ));
     }
@@ -3292,7 +4919,7 @@ mod tests {
         cells: &[Cell],
     ) -> (GpuSimulation, World) {
         assert_eq!(cells.len(), (width * height) as usize);
-        let gpu = GpuSimulation::new(
+        let mut gpu = GpuSimulation::new(
             context,
             SimulationConfig {
                 width,
@@ -3301,6 +4928,8 @@ mod tests {
             },
         )
         .expect("custom GPU simulation");
+        gpu.set_schedule(SimulationSchedule::Activity)
+            .expect("custom world activity schedule");
         gpu.overwrite_cells_for_test(cells)
             .expect("custom GPU upload");
         let reference = reference_world(width, height, cells);
@@ -3427,6 +5056,28 @@ mod tests {
             .physical_device()
             .properties()
             .max_compute_work_group_count[0];
+        if let Some(height) = limit_x
+            .checked_add(1)
+            .and_then(|tiles| tiles.checked_mul(sand_shared::ACTIVITY_TILE_SIZE))
+            .filter(|&height| {
+                sand_shared::ACTIVITY_TILE_SIZE
+                    .checked_mul(height)
+                    .is_some()
+            })
+        {
+            assert!(matches!(
+                GpuSimulation::new_with_schedule(
+                    &context,
+                    SimulationConfig {
+                        width: sand_shared::ACTIVITY_TILE_SIZE,
+                        height,
+                        seed: 1,
+                    },
+                    SimulationSchedule::Activity,
+                ),
+                Err(SimulationError::ActivityDispatchLimit { .. })
+            ));
+        }
         if let Some(width) = limit_x
             .checked_mul(8)
             .and_then(|value| value.checked_add(1))
@@ -3971,6 +5622,27 @@ mod tests {
                     "phase6 boundary changed at {index}"
                 );
             }
+        }
+    }
+
+    fn assert_cells_bits_match(name: &str, actual: &[Cell], expected: &[Cell]) {
+        assert_eq!(actual.len(), expected.len(), "cell count mismatch: {name}");
+        for (index, (actual, expected)) in actual.iter().zip(expected).enumerate() {
+            assert_eq!(
+                [
+                    actual.material_id,
+                    actual.flags_lifetime,
+                    actual.temperature.to_bits(),
+                    actual.aux,
+                ],
+                [
+                    expected.material_id,
+                    expected.flags_lifetime,
+                    expected.temperature.to_bits(),
+                    expected.aux,
+                ],
+                "complete Cell bit mismatch for {name} at {index}"
+            );
         }
     }
 

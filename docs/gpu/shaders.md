@@ -2,7 +2,7 @@
 
 Rust-GPU entry points use fixed names, set/binding numbers, push-constant ranges, and workgroup sizes. The generated cargo-gpu manifest currently records source paths and entry-point names; descriptor and push-constant ABI remains defined by shader source, shared `repr(C)` types, Vulkano reflection during pipeline construction, and explicit host/GPU tests. SPIR-V is independently validated before loading. Fallback modules must preserve the same ABI.
 
-The pinned module currently exposes seventeen entry points:
+The pinned module currently exposes twenty-two entry points:
 
 - `probe_increment`: 64-thread compute probe with storage buffer set 0/binding 0 and `SimPushConstants`.
 - `fullscreen_vertex`: generates one oversized screen triangle and UV coordinates from `vertex_index`; it has no vertex-buffer inputs.
@@ -12,6 +12,23 @@ The pinned module currently exposes seventeen entry points:
 - `apply_edits`: one 64-thread invocation per host-coalesced edit, writing unique authoritative cell indices.
 - `matter_partition`: 8×8 invocations, each owning one bounded 2×2 block of the selected partition, reading previous-tick canonical A at set 0/binding 1 for the block center, then calling the shared air-advection and generic matter rule on binding-0 Cells.
 - `thermal_pair`: 8×8 invocations, each owning one checked horizontal or vertical pair in the selected even/odd heat color and calling the shared weighted-conduction rule through set 0/binding 0.
+- `activity_probe`: 64 threads with one global invocation per 16×16 tile;
+  reads Cells at binding 0 and canonical A at binding 1, then fully writes one
+  `ActivitySeed` at binding 2 after probing all four matter and heat colors with
+  exact global origins, current tick/seed, canonical A, and complete Cell bits.
+- `activity_halo`: 64 threads; reads base seeds at binding 0 and fully writes the
+  in-bounds Chebyshev-one `ActivityMask` at binding 1.
+- `activity_compact`: 64 threads; reads scheduled masks at binding 0, atomically
+  appends unique `CompactTile` records at binding 1, and increments only x of
+  the reset `IndirectDispatch` at binding 2.
+- `matter_partition_sparse`: 8×8 local lanes and one indirect workgroup per
+  compact tile; Cells are read/write at binding 0, A is read at binding 1, and
+  compact indices are read at binding 2. Randomness and ownership use global
+  canonical origins, and cross-tile writes are not clipped.
+- `thermal_pair_sparse`: 8×8 local lanes and one indirect workgroup per compact
+  tile; Cells are read/write at binding 0 and compact indices are read at
+  binding 1. Each lane covers both disjoint row/column halves for the selected
+  color, including legal H1/V1 boundary crossings.
 - `air_cell_couple`: 8×8 invocations, each owning one clipped 4×4 fine block and its canonical AirCell; Cells are read/write at set 0/binding 0 and A is read/write at binding 1.
 - `thermal_evaluate`: one 64-thread invocation per Cell; reads the stable grid at set 0/binding 0 and canonical pressure at binding 3, writes one complete proposal at binding 1 without the retired fixed room bath, and atomically adds lifecycle/reaction events to binding 2.
 - `air_sources`: 8×8 invocations; reads stable Cells at binding 0, packed proposals at binding 1, and canonical A at binding 2, then fully overwrites packed B at binding 3 and one obstruction word at binding 4. Outer destinations become exact default, but an outer ordinary Wall still records obstruction for adjacent interior stencils.

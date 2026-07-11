@@ -6,7 +6,33 @@ benchmark, and measured packing/fusion decisions without changing Phase 7
 simulation results.
 
 Status: in progress (design frozen 2026-07-11 after the Phase 7 exit gate;
-implementation not yet started).
+shared ABI/oracle, shaders, Dense/Activity graphs, telemetry, and benchmark
+runner implemented; official baselines, experiments, and final gates pending).
+
+## Implementation evidence (2026-07-11)
+
+- `c876fc5` adds the exact production activity ABI/probe/halo helpers and 41
+  shared-rule tests; `1520f4b` adds the independently written scalar scheduler
+  and raises the reference suite to 44 tests.
+- `80a62ac` adds the five sparse entry points and a reproducible 22-entry SPIR-V
+  module. Shader source hash is
+  `80f0ef4c68bcfa38898f686f739692c088c86e314453d83b064e988eb3f3f5ae`,
+  shared source hash is
+  `b6f866ff27d07388c5f43267b2a307560df398893c18e0f40c6ddf864234be5d`,
+  and SPIR-V hash is
+  `a89c4a7b78a9691579626fa336839bd0e43c01c23334a8688162b3585af9b9e2`;
+  two rebuilds and `spirv-val` passed.
+- The engine owns selectable Dense/Activity graphs, exact restore fallback,
+  query telemetry, and symmetric host readback. Its validation-enabled suite
+  passes 36/36 in 79.66 seconds, including every inherited custom Phase 6/7
+  regression under Activity and 16 fixed partial-grid seeds for eight ticks
+  each with bit-exact Cell/proposal/A/B/mask/counter/diagnostic comparisons.
+- `9161202` adds the exact release runner and freezes all five initial V2 hashes.
+  One unofficial release warmup/sample at 1920×1080 passed every scene below
+  100 ms, reported all 22 stages, and produced matching Dense/Activity final V2
+  hashes and diagnostics. This short smoke is integration evidence only: it is
+  not the three-trial promotion verdict or a substitute for the remaining
+  packing/fusion experiments.
 
 ## Scope and source basis
 

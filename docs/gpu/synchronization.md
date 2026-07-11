@@ -24,6 +24,29 @@ Camera and field-mode updates mutate only CPU-owned presentation push constants 
 
 The edit-only submission remains a second three-node graph with the same resources and flight: declared host edit/counter/thermal-diagnostic writes and `apply edits → statistics → thermal diagnostics` order the Cell write before both scans. The last task zeros all thermal counters before atomically rebuilding state counts. It neither reads nor writes A, B, or mask, so paused fan/Wall edits affect air only on the next full tick.
 
+Phase 8 keeps the Dense graph and compiles an Activity graph over the same
+resources. Its added chain is `edits → probe → halo → indirect reset →
+compact →` the eight fine passes. Probe declares Cell/A reads plus base-mask
+write; halo declares base read/scheduled write; reset declares
+`COPY_TRANSFER_WRITE` on the command; compact declares scheduled read,
+compact-list write, and command storage read/write. Every sparse fine node
+declares compact-list storage read and command `INDIRECT_COMMAND_READ` in
+addition to its inherited Cell/A accesses. Linear edges establish the required
+storage/transfer-write to indirect-read barriers. Within each color canonical
+global primitives remain disjoint even when they cross tile boundaries, so
+unordered compact workgroups introduce no write race or floating reduction.
+
+Timestamp query pools are outside TaskGraph resource tracking. Under the shared
+gate and `Flight(1)`, the first task command-resets the exact used private range,
+writes boundary zero, and each task writes its unique next boundary at
+`AllCommands`. Results are read only after the main flight is idle and before
+the next reset. An explicit telemetry request then runs one declared two-buffer
+host-read task; pinned TaskGraph submits an otherwise-empty command buffer and
+invalidates noncoherent ranges before the closure, so that excluded submission
+is waited identically for Dense and Activity. Any failed wait that can represent
+previously submitted work invalidates telemetry and poisons the shared GPU
+state.
+
 Snapshot, restore, inspection, and test readback use one-shot transfer graphs while holding the same gate after an idle wait. Snapshot copies Cells and canonical A into separate staging buffers. Inspection copies one Cell and its owning AirCell from one idle state. Restore validates before GPU work, writes private Cell/Air staging, copies Cells and the uploaded air to both A and B, and clears mask scratch with complete declared transfer writes. After that copy completes, a second gated step publishes recomputed counters and zero diagnostics; seed and tick change only after both steps finish. Explicit pre-submit failure leaves the old state usable. Once the copy execute is entered, an execute, wait, or post-copy diagnostic-publication error is conservatively treated as possibly submitted, sets the shared poison flag, and claims no rollback. GPU-state simulation calls and rendering then reject; CPU-only presentation setters, immutable metadata, and cleanup waits remain safe.
 
 The presentation graph declares graph-wide host writes for the overlay vertex and atlas buffers. Its fullscreen node declares Cell and canonical-A fragment reads plus color-attachment write. Its second graphics node declares vertex-stage storage-read, fragment-stage storage-read, and color-attachment read/write. The explicit `fullscreen → overlay` edge makes the fullscreen color write happen before overlay blending on the same framebuffer; the host declarations and TaskGraph flush make each `TaskContext` prefix upload visible before its shader read. Presentation still executes under the shared gate after the oldest flight wait, so host prefixes cannot be overwritten while a prior frame reads them.

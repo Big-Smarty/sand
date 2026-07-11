@@ -39,6 +39,27 @@ The edit task obtains its mapped prefix through `TaskContext::write_buffer`, so 
 
 The authoritative Cell and canonical-air buffers are never host-mapped. Test-only differential boundaries use separate one-shot copy and host-read executions after flight waits for Cells and A. Both unsafe paths locally prove exclusive graph use, exact resource identity and usage, exhaustive mapping, and complete declared accesses.
 
+Phase 8 retains that eighteen-node graph as Dense and adds a twenty-two-node
+Activity graph sharing every authoritative and Phase 7 scratch allocation. Four
+new nodes classify exact 16×16 tile changes, dilate one tile, transfer-reset a
+12-byte `{0,1,1}` command, and compact scheduled indices. The following four
+matter and four heat tasks use `dispatch_indirect` at aligned offset zero;
+TaskGraph access declarations cover the command/list identities and explicit
+edges make reset/compact writes visible to every indirect consumer. The local
+unsafe proof additionally bounds GPU-produced x by both tile count and the
+device limit, proves the compact prefix unique/in-range, and preserves global
+Cell/A indexing independent of append order. Activity construction is rejected
+when the indirect bound cannot be proved; Dense remains available.
+
+One private Vulkano timestamp query pool supplies 19 Dense or 23 Activity
+boundaries when the selected queue family exposes timestamp bits. Query reset
+and writes use the raw recording-command-buffer escape hatch because TaskGraph
+has no query resource. Their same-device lifetime, unique indices, reset order,
+gate, and `Flight(1)` exclusion are proved locally. `GpuSimulation` exposes a
+main-flight-only wait boundary for benchmark timing; later telemetry resolution
+reads results and performs one symmetric, explicitly waited TaskGraph host-read
+submission for counters plus the indirect command.
+
 Presentation takes a typed simulation render source rather than caller-supplied raw IDs. Construction verifies identical `Resources`, flight, and context execution gate. Its fullscreen node declares authoritative-Cell and canonical-A fragment-storage reads plus color-target write; raw descriptors name those same physical IDs. The full-viewport fragment shader performs direct nearest-Cell/coarse-AirCell mapping. Separate simulation/presentation graphs remain safe because every adapter holds the shared execution gate across the oldest-flight wait and unsafe execution, preventing the TOCTOU overlap that independent waits alone would permit. Rendering checks the restore-poison flag only after acquiring that gate.
 
 Phase 5 introduced camera push constants without changing the then-current access set; Phase 7 adds canonical A at binding 1 and repurposes byte 28 as `field_mode`. `Presentation` retains authoritative grid dimensions, refreshes physical framebuffer dimensions when installing a recreated swapchain, and accepts validated camera center/scale plus CPU-only field-mode updates without recompiling the graph. The shader's fixed outside-grid background prevents camera samples from manufacturing reads by clamping to a valid boundary index.

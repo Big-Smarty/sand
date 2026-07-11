@@ -42,6 +42,9 @@ Last updated: 2026-07-11
 - An eighteen-node TaskGraph tick with locally conservative Cell/ambient coupling, stable split pressure/velocity/transport, bounded fans and sources, pressure-sensitive Water/Steam phases, and air-biased matter motion that preserves the no-direct-Liquid/Liquid invariant.
 - V2 Cell+air persistence with strict V1 migration, transactional restore/poison behavior, pressure/velocity/ambient overlays, quantized fan tools, and synchronized Cell/Air inspection.
 - Wayland shutdown orders egui's borrowed clipboard state before event-loop teardown, then waits/drops presentation and releases the window; live compositor close now exits 0 without a coredump.
+- Selectable Dense and exact Activity TaskGraphs over the same GPU-owned state, with 16×16 current-tick probing, one-tile halo, bounded atomic compaction, and indirect matter/heat dispatch while the complete Phase 7 tail remains dense.
+- Private per-stage timestamp queries and epoch-coherent explicit telemetry for completed tick, effective schedule, raw/rounded GPU time, occupied Cells, scheduled tiles, total tiles, and stable stage intervals; normal frames perform no host telemetry read.
+- An independently written activity oracle, test-only full scratch differentials, a frozen five-scene release runner, exact fixture hashes, raw JSON reports, Radeon identity checks, and Dense/Activity promotion comparison that retains Dense unless measured evidence earns a switch.
 
 ## Not started
 
@@ -49,7 +52,7 @@ Last updated: 2026-07-11
 
 ## In progress
 
-- Phase 8 dense-equivalence semantics, exact current-tick activity probe, 16×16 tile/halo ownership, bounded compaction/indirect ABI, timestamp telemetry, and `phase8_release_v1` benchmark contract are frozen after independent review; baseline capture and implementation are next, and no sparse scheduling state has been added yet.
+- Phase 8 scheduler, oracle, shaders, engine graphs, timestamp telemetry, and `phase8_release_v1` runner are implemented and independently reviewed. Dense remains the default. Official three-trial Dense/Activity evidence, validation smoke, packing/fusion experiments, live-window verification, and final documentation reconciliation remain open.
 
 ## Latest verification
 
@@ -65,6 +68,9 @@ Last updated: 2026-07-11
 - Validation-enabled Phase 5 offscreen pixels proved camera background/orientation, overlay ordering, atlas sampling, premultiplied blending, and physical scissor clipping.
 - Phase 5 pure tests passed for 1.0/1.5/2.0 DPI scissors, camera round trips, input ownership, clipped brush edits, pause/step, transactional texture deltas, save corruption, atomic replacement, and deterministic screenshot pixels.
 - `RUST_LOG=info cargo run -p sand-app` rendered all four Phase 7 display modes on Wayland/niri with validation enabled, painted and decoded a `(1, 0)` tagged fan, inspected synchronized Cell `(181, 84)` and AirCell `(45, 21)` state, retained the complete scrollable inspector through a `936x1134` to `700x800` resize, and exited zero on compositor close without validation or shutdown errors.
+- Phase 8 host gates pass 41 shared-rule tests, 44 independent-reference tests, 36 engine tests, 14 app tests, and 7 exact benchmark-runner tests; `just check` and the 22-entry shader lock/reflection test are green.
+- The expanded validation-enabled engine suite passes 36/36 in 79.66 seconds, including Activity execution of inherited material/thermal/air regressions and 16 fixed partial-grid seeds × 8 ticks with per-tick bit-exact Cell, proposal, A, B, obstruction, counter, diagnostic, activity-mask, and compact-set checks.
+- Unofficial one-warmup/one-sample release smokes at 1920×1080 completed all five Dense and Activity scenes, matched final V2 hashes and diagnostics across schedules, reported 19/23 query boundaries and 0–8,160 scheduled tiles, and kept the Activity sample wall time below 100 ms in every scene. Official three-trial verdict evidence remains pending.
 
 ## Known risks
 

@@ -27,3 +27,24 @@ Temperature produced by a simulation tick is finite and bounded in the authorita
 Phase 7 implements canonical/scratch coarse `AirCell` fields at scale four plus an obstruction mask, all owned by the existing `GpuSimulation` and sole TaskGraph `Resources` collection. A split pressure → velocity → transport solver keeps A canonical at completed tick boundaries; a uniquely owned clipped 4×4 coupling pass replaces Phase 6's room bath while conserving bounded Cell/ambient energy locally. Coupling still runs on the outer coarse ring against current canonical A, after which sources, pressure, velocity, and transport publish exact default reservoir destinations. An ordinary outer-ring Wall is nevertheless recorded in the mask and can seal the adjacent interior stencil. Matter samples previous-tick velocity only through Empty/Gas routes, so air cannot reintroduce direct Liquid/Liquid transposition.
 
 Canonical A participates in synchronized inspection, direct field presentation, and V2 persistence; V1 migration synthesizes zero air. Restore uploads Cells and both air sides, clears mask scratch, then publishes counters, diagnostics, seed, and tick. Explicit pre-submit failures leave state usable. Once the copy execute is entered, a possibly submitted failure cannot soundly promise rollback, so a shared poison flag makes subsequent GPU-state simulation operations and `Presentation::render` fail. Immutable tick/extent metadata, CPU-only presentation setters, and cleanup waits remain available.
+
+Phase 8 retains the unchanged eighteen-node Dense graph and adds a selectable
+twenty-two-node Activity graph over the same authoritative and scratch buffers.
+An exact current-tick classifier probes all four matter and four heat colors for
+each 16×16 tile, a second pass applies one Chebyshev tile of halo, and bounded
+GPU compaction produces a unique tile prefix plus one Vulkan indirect command.
+Only the eight fine matter/heat passes become indirect; coupling, proposals,
+sources, the air solve, and diagnostics remain dense. Compact order is not a
+randomness input, canonical primitive origins may cross tile boundaries, and
+Dense/Activity Cells plus all Phase 7 scratch state match bit-for-bit on one
+backend. Restore invalidates telemetry and forces one successful Dense tick
+before Activity resumes. Dense remains the ordinary-constructor default until
+the frozen Radeon benchmark promotion gate is satisfied.
+
+Each full graph command-resets a private timestamp query range and writes one
+`AllCommands` boundary after every task when the queue exposes timestamp bits.
+Telemetry is an explicit coherent epoch: normal frames only write queries, while
+an explicit request waits the main flight, reads query results, and performs one
+identical post-timer TaskGraph host-read task for counters and the indirect
+command. `wait_for_tick_completion` exposes the main-flight-only benchmark
+boundary so that excluded telemetry work cannot leak into blocking wall time.
