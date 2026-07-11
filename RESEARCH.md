@@ -8,7 +8,7 @@ Research is dated, source-linked, and separated from normative architecture deci
 | Rust-GPU | [rust-gpu.md](docs/research/rust-gpu.md) | pinned alpha behavior reviewed 2026-07-11 |
 | GPU CA | [gpu-ca.md](docs/research/gpu-ca.md) | algorithm selected |
 | Powder Toy behavior/licensing | [powder-toy.md](docs/research/powder-toy.md) | behavioral reference only |
-| UI and toolchain | [ui-toolchain.md](docs/research/ui-toolchain.md) | baseline selected |
+| UI and toolchain | [ui-toolchain.md](docs/research/ui-toolchain.md) | egui input, atlas, and TaskGraph overlay verified 2026-07-11 |
 | Codex model routing | [models.md](docs/research/models.md) | reviewed 2026-07-09 |
 
 New dependency pins, shader ABI changes, and synchronization changes require a new dated entry here and a matching ADR or architecture update.

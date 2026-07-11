@@ -13,6 +13,7 @@ rust-version = "1.88"
 anyhow = "1.0"
 bytemuck = { version = "1.25", features = ["derive", "must_cast"] }
 glam = "=0.33.2"
+png = "=0.18.1"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 thiserror = "2.0"

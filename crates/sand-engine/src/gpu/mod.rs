@@ -6,7 +6,10 @@ pub mod simulation;
 pub mod taskgraph_backend;
 
 pub use context::{GpuContext, GpuContextConfig, GpuInitError};
-pub use presentation::{FrameOutcome, Presentation, PresentationError};
+pub use presentation::{
+    FrameOutcome, OverlayDraw, OverlayError, OverlayFilter, OverlayFrame, OverlayInputVertex,
+    OverlayTexture, OverlayTextureId, Presentation, PresentationCamera, PresentationError,
+};
 pub use simulation::{GpuSimulation, SimulationError};
 
 use std::sync::Arc;

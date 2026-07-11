@@ -7,8 +7,9 @@ use sand_shared::SimPushConstants;
 
 #[cfg(target_arch = "spirv")]
 use sand_shared::{
-    Cell, EditCell, MATERIAL_ID_COUNT, MaterialId, counter_random, material_metadata_or_inert,
-    update_matter_block,
+    Cell, EditCell, MATERIAL_ID_COUNT, MaterialId, OverlayPushConstants, OverlayVertex,
+    PRESENTATION_BACKGROUND_RGBA8, PRESENTATION_OUTSIDE_GRID, PresentationPushConstants,
+    counter_random, material_metadata_or_inert, presentation_cell_index, update_matter_block,
 };
 
 #[cfg(target_arch = "spirv")]
@@ -137,23 +138,109 @@ pub fn fullscreen_vertex(
 #[spirv(fragment)]
 pub fn present_cells_fragment(
     #[spirv(storage_buffer, descriptor_set = 0, binding = 0)] cells: &[Cell],
-    #[spirv(push_constant)] constants: &SimPushConstants,
-    #[spirv(location = 0)] uv: Vec2,
+    #[spirv(push_constant)] constants: &PresentationPushConstants,
+    #[spirv(frag_coord)] fragment_coordinate: Vec4,
     output: &mut Vec4,
 ) {
-    if constants.width == 0 || constants.height == 0 {
-        *output = packed_rgba_to_vec4(0xffff_00ff);
-        return;
-    }
-    let x = ((uv.x * constants.width as f32) as u32).min(constants.width - 1);
-    let y = ((uv.y * constants.height as f32) as u32).min(constants.height - 1);
-    let index = y * constants.width + x;
-    let color = if (index as usize) < cells.len() {
+    let index = presentation_cell_index(constants, [fragment_coordinate.x, fragment_coordinate.y]);
+    let color = if index != PRESENTATION_OUTSIDE_GRID && (index as usize) < cells.len() {
         material_metadata_or_inert(cells[index as usize].material_id).color_rgba8
     } else {
-        0xffff_00ff
+        PRESENTATION_BACKGROUND_RGBA8
     };
     *output = packed_rgba_to_vec4(color);
+}
+
+/// Expands one app-prepared overlay vertex from storage into clip space.
+#[cfg(target_arch = "spirv")]
+#[spirv(vertex)]
+pub fn overlay_vertex(
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 0)] vertices: &[OverlayVertex],
+    #[spirv(push_constant)] constants: &OverlayPushConstants,
+    #[spirv(vertex_index)] vertex_index: u32,
+    #[spirv(position)] position: &mut Vec4,
+    #[spirv(location = 0)] atlas_uv: &mut Vec2,
+    #[spirv(location = 1)] color: &mut Vec4,
+) {
+    if vertex_index as usize >= vertices.len()
+        || constants.framebuffer_width == 0
+        || constants.framebuffer_height == 0
+    {
+        *position = vec4(2.0, 2.0, 0.0, 1.0);
+        *atlas_uv = vec2(0.0, 0.0);
+        *color = vec4(0.0, 0.0, 0.0, 0.0);
+        return;
+    }
+    let vertex = vertices[vertex_index as usize];
+    let physical_x = vertex.position_points[0] * constants.pixels_per_point;
+    let physical_y = vertex.position_points[1] * constants.pixels_per_point;
+    *position = vec4(
+        physical_x * 2.0 / constants.framebuffer_width as f32 - 1.0,
+        physical_y * 2.0 / constants.framebuffer_height as f32 - 1.0,
+        0.0,
+        1.0,
+    );
+    *atlas_uv = Vec2::from_array(vertex.atlas_uv);
+    *color = packed_rgba_to_vec4(vertex.color_rgba8);
+}
+
+/// Samples the packed RGBA8 storage atlas and modulates premultiplied color.
+#[cfg(target_arch = "spirv")]
+#[spirv(fragment)]
+pub fn overlay_fragment(
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 1)] atlas: &[u32],
+    #[spirv(push_constant)] constants: &OverlayPushConstants,
+    #[spirv(location = 0)] atlas_uv: Vec2,
+    #[spirv(location = 1)] color: Vec4,
+    output: &mut Vec4,
+) {
+    *output = sample_overlay_atlas(atlas, constants, atlas_uv) * color;
+}
+
+#[cfg(target_arch = "spirv")]
+fn sample_overlay_atlas(atlas: &[u32], constants: &OverlayPushConstants, uv: Vec2) -> Vec4 {
+    if constants.atlas_width == 0 || constants.atlas_height == 0 || atlas.is_empty() {
+        return vec4(0.0, 0.0, 0.0, 0.0);
+    }
+    let max_x = constants.atlas_width - 1;
+    let max_y = constants.atlas_height - 1;
+    if constants.linear_filter == 0 {
+        let x = ((uv.x * constants.atlas_width as f32) as u32).min(max_x);
+        let y = ((uv.y * constants.atlas_height as f32) as u32).min(max_y);
+        let index = y * constants.atlas_width + x;
+        return if (index as usize) < atlas.len() {
+            packed_rgba_to_vec4(atlas[index as usize])
+        } else {
+            vec4(0.0, 0.0, 0.0, 0.0)
+        };
+    }
+    let sample_x = (uv.x * constants.atlas_width as f32 - 0.5)
+        .max(0.0)
+        .min(max_x as f32);
+    let sample_y = (uv.y * constants.atlas_height as f32 - 0.5)
+        .max(0.0)
+        .min(max_y as f32);
+    let x0 = sample_x as u32;
+    let y0 = sample_y as u32;
+    let x1 = (x0 + 1).min(max_x);
+    let y1 = (y0 + 1).min(max_y);
+    let tx = sample_x - x0 as f32;
+    let ty = sample_y - y0 as f32;
+    let top = read_overlay_atlas(atlas, constants.atlas_width, x0, y0) * (1.0 - tx)
+        + read_overlay_atlas(atlas, constants.atlas_width, x1, y0) * tx;
+    let bottom = read_overlay_atlas(atlas, constants.atlas_width, x0, y1) * (1.0 - tx)
+        + read_overlay_atlas(atlas, constants.atlas_width, x1, y1) * tx;
+    top * (1.0 - ty) + bottom * ty
+}
+
+#[cfg(target_arch = "spirv")]
+fn read_overlay_atlas(atlas: &[u32], width: u32, x: u32, y: u32) -> Vec4 {
+    let index = y * width + x;
+    if (index as usize) < atlas.len() {
+        packed_rgba_to_vec4(atlas[index as usize])
+    } else {
+        vec4(0.0, 0.0, 0.0, 0.0)
+    }
 }
 
 /// Counts stable material IDs and invalid cells after the matter passes.

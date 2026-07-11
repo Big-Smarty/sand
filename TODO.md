@@ -39,10 +39,11 @@ Last reviewed: 2026-07-11
 
 - [x] Begin Phase 5 only after the Phase 4 exit gate is recorded and `ROADMAP.md` is checked.
 - [x] Expand the detailed Phase 5 architecture, formats, and acceptance tests before implementation.
-- [ ] Integrate egui/egui-winit input and an in-tree TaskGraph overlay renderer.
-- [ ] Add palette/tools, camera, pause/step, inspector, and screenshots.
-- [ ] Add versioned save/load with strict corrupt/unsupported-data rejection.
-- [ ] Pass high-DPI, input-routing, UI, screenshot, round-trip, and corrupt-save tests.
+- [x] Integrate egui/egui-winit input and an in-tree TaskGraph overlay renderer.
+- [x] Add the validated physical-pixel camera presentation ABI and fixed outside-grid background.
+- [x] Add palette/tools, camera, pause/step, inspector, and screenshots.
+- [x] Add versioned save/load with strict corrupt/unsupported-data rejection.
+- [x] Pass high-DPI, input-routing, UI, screenshot, round-trip, and corrupt-save tests.
 
 ## Maintenance
 

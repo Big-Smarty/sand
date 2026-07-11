@@ -4,6 +4,7 @@
 
 pub mod gpu;
 pub mod persistence;
+pub mod screenshot;
 
 /// Configuration for a bounded simulation world.
 #[derive(Clone, Copy, Debug)]

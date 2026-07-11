@@ -5,6 +5,8 @@
 
 use std::{
     any::Any,
+    collections::BTreeMap,
+    ops::Range,
     slice,
     sync::{Arc, Mutex},
 };
@@ -13,6 +15,7 @@ use raw_window_handle::{HasDisplayHandle, HasWindowHandle};
 use thiserror::Error;
 use vulkano::{
     Validated, VulkanError,
+    buffer::{BufferCreateInfo, BufferUsage},
     descriptor_set::{
         DescriptorBufferInfo, DescriptorSet, WriteDescriptorSet,
         allocator::StandardDescriptorSetAllocator,
@@ -20,17 +23,20 @@ use vulkano::{
     device::Device,
     format::Format,
     image::ImageUsage,
+    memory::allocator::{AllocationCreateInfo, DeviceLayout, MemoryTypeFilter},
     pipeline::{
         DynamicState, GraphicsPipeline, Pipeline, PipelineBindPoint, PipelineLayout,
         PipelineShaderStageCreateInfo,
         graphics::{
             GraphicsPipelineCreateInfo,
-            color_blend::{ColorBlendAttachmentState, ColorBlendState},
+            color_blend::{
+                AttachmentBlend, BlendFactor, BlendOp, ColorBlendAttachmentState, ColorBlendState,
+            },
             input_assembly::InputAssemblyState,
             multisample::MultisampleState,
             rasterization::RasterizationState,
             vertex_input::VertexInputState,
-            viewport::{Viewport, ViewportState},
+            viewport::{Scissor, Viewport, ViewportState},
         },
     },
     render_pass::Subpass,
@@ -40,11 +46,15 @@ use vulkano_taskgraph::{
     ClearValues, Id, QueueFamilyType, Task, TaskContext, TaskResult,
     command_buffer::RecordingCommandBuffer,
     graph::{AttachmentInfo, CompileInfo, ExecutableTaskGraph, ExecuteError, TaskGraph},
-    resource::{AccessTypes, Flight, ImageLayoutType, Resources},
+    resource::{AccessTypes, Flight, HostAccessType, ImageLayoutType, Resources},
     resource_map,
 };
 
 use super::{GpuContext, GpuSimulation, load_shader_module};
+
+const MAX_OVERLAY_VERTICES: usize = 1_000_000;
+const OVERLAY_ATLAS_SIDE: u32 = 4_096;
+const MAX_OVERLAY_ATLAS_PIXELS: usize = OVERLAY_ATLAS_SIDE as usize * OVERLAY_ATLAS_SIDE as usize;
 
 /// A failure while creating, resizing, or executing presentation resources.
 #[derive(Debug, Error)]
@@ -96,12 +106,139 @@ pub enum PresentationError {
     /// TaskGraph execution failed for a reason other than an out-of-date swapchain.
     #[error("could not execute presentation graph: {0}")]
     Execute(String),
+    /// Camera coordinates or scale were non-finite or non-positive.
+    #[error(
+        "camera center must be finite and physical pixels per cell must be finite and positive"
+    )]
+    InvalidCamera,
+    /// The prepared overlay does not match the current physical target.
+    #[error("overlay was prepared for {prepared:?}, current framebuffer is {actual:?}")]
+    OverlayExtent {
+        /// Extent used during overlay preparation.
+        prepared: [u32; 2],
+        /// Current physical framebuffer extent.
+        actual: [u32; 2],
+    },
+}
+
+/// Camera parameters consumed by direct cell presentation.
+///
+/// The center uses grid-cell coordinates and the scale is explicitly physical
+/// pixels per cell. Callers that store logical points per cell must multiply by
+/// the current window scale factor exactly once before updating presentation.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PresentationCamera {
+    /// Camera center in grid-cell coordinates.
+    pub center: [f32; 2],
+    /// Uniform scale in physical pixels per cell.
+    pub physical_pixels_per_cell: f32,
+}
+
+/// Stable application texture key used by one prepared overlay frame.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub enum OverlayTextureId {
+    /// Texture managed by egui.
+    Managed(u64),
+    /// Texture registered by the application.
+    User(u64),
+}
+
+/// Sampling filter supported by the storage-buffer atlas shader.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum OverlayFilter {
+    /// Select the nearest atlas texel.
+    Nearest,
+    /// Bilinearly blend the four nearest atlas texels.
+    Linear,
+}
+
+/// One owned premultiplied-sRGBA texture referenced by an overlay frame.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct OverlayTexture {
+    /// Stable texture key used by draw records.
+    pub id: OverlayTextureId,
+    /// Texture width and height.
+    pub size: [u32; 2],
+    /// Tightly packed RGBA8 bytes in top-to-bottom row order.
+    pub rgba8: Vec<u8>,
+    /// Clamp-to-edge sampling filter.
+    pub filter: OverlayFilter,
+}
+
+/// One app-prepared overlay vertex with texture-local normalized UV.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct OverlayInputVertex {
+    /// Position in egui logical points.
+    pub position_points: [f32; 2],
+    /// Texture-local normalized coordinates.
+    pub uv: [f32; 2],
+    /// Premultiplied sRGBA8 color.
+    pub color_srgba_premultiplied: [u8; 4],
+}
+
+/// One ordered non-indexed overlay draw.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct OverlayDraw {
+    /// Texture sampled by this draw.
+    pub texture_id: OverlayTextureId,
+    /// Expanded vertex range in [`OverlayFrame::vertices`].
+    pub vertices: Range<u32>,
+    /// Physical-pixel scissor offset.
+    pub scissor_offset: [u32; 2],
+    /// Physical-pixel scissor extent.
+    pub scissor_extent: [u32; 2],
+}
+
+/// Complete owned input for one overlay render.
+#[derive(Clone, Debug, PartialEq)]
+pub struct OverlayFrame {
+    /// Physical pixels per egui logical point.
+    pub pixels_per_point: f32,
+    /// Physical target extent used when preparing scissors.
+    pub framebuffer_extent: [u32; 2],
+    /// Textures referenced by this frame.
+    pub textures: Vec<OverlayTexture>,
+    /// Expanded non-indexed vertices in painter order.
+    pub vertices: Vec<OverlayInputVertex>,
+    /// Ordered draws over `vertices`.
+    pub draws: Vec<OverlayDraw>,
+}
+
+/// A rejected overlay packet or bounded atlas upload.
+#[derive(Clone, Debug, Error, PartialEq)]
+pub enum OverlayError {
+    /// Frame scale or extent is invalid.
+    #[error("overlay pixels-per-point or framebuffer extent is invalid")]
+    InvalidFrame,
+    /// Geometry exceeds the fixed renderer capacity.
+    #[error("overlay vertex count {requested} exceeds limit {limit}")]
+    VertexCapacity {
+        /// Submitted expanded vertex count.
+        requested: usize,
+        /// Fixed renderer limit.
+        limit: usize,
+    },
+    /// A vertex or draw contains invalid coordinates/ranges.
+    #[error("overlay geometry or scissor is invalid")]
+    InvalidGeometry,
+    /// A texture key is missing or duplicated.
+    #[error("overlay texture {0:?} is missing or duplicated")]
+    InvalidTexture(OverlayTextureId),
+    /// A texture has invalid dimensions or byte length.
+    #[error("overlay texture {0:?} has invalid dimensions or pixels")]
+    InvalidTexturePixels(OverlayTextureId),
+    /// Referenced textures do not fit the fixed atlas.
+    #[error("overlay textures exceed the {side}x{side} atlas")]
+    AtlasCapacity {
+        /// Fixed square atlas side in texels.
+        side: u32,
+    },
 }
 
 /// Result of a requested presentation frame.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FrameOutcome {
-    /// A fullscreen frame was submitted and presented.
+    /// A cell-and-overlay frame was submitted and presented.
     Presented,
     /// Rendering was skipped because one or both window dimensions were zero.
     SkippedZeroExtent,
@@ -109,7 +246,7 @@ pub enum FrameOutcome {
     SwapchainOutOfDate,
 }
 
-/// Owns the physical swapchain and its compiled fullscreen TaskGraph.
+/// Owns the physical swapchain and its compiled cell/overlay TaskGraph.
 pub struct Presentation {
     device: Arc<Device>,
     resources: Arc<Resources>,
@@ -127,7 +264,38 @@ pub struct Presentation {
 
 struct PresentationWorld {
     viewport: Viewport,
-    constants: sand_shared::SimPushConstants,
+    constants: sand_shared::PresentationPushConstants,
+    overlay: PackedOverlayFrame,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct PackedOverlayDraw {
+    vertices: Range<u32>,
+    scissor: Scissor,
+    linear_filter: bool,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct PackedOverlayFrame {
+    source_extent: [u32; 2],
+    pixels_per_point: f32,
+    atlas_extent: [u32; 2],
+    atlas: Vec<u32>,
+    vertices: Vec<sand_shared::OverlayVertex>,
+    draws: Vec<PackedOverlayDraw>,
+}
+
+impl Default for PackedOverlayFrame {
+    fn default() -> Self {
+        Self {
+            source_extent: [1, 1],
+            pixels_per_point: 1.0,
+            atlas_extent: [1, 1],
+            atlas: vec![0],
+            vertices: Vec::new(),
+            draws: Vec::new(),
+        }
+    }
 }
 
 enum RecreateOutcome {
@@ -203,7 +371,47 @@ impl Presentation {
             .transpose()?
             .flatten();
 
+        let overlay_vertices = context
+            .resources()
+            .create_buffer(
+                &BufferCreateInfo {
+                    usage: BufferUsage::STORAGE_BUFFER,
+                    ..Default::default()
+                },
+                &AllocationCreateInfo {
+                    memory_type_filter: MemoryTypeFilter::PREFER_HOST
+                        | MemoryTypeFilter::HOST_SEQUENTIAL_WRITE,
+                    ..Default::default()
+                },
+                DeviceLayout::new_unsized::<[sand_shared::OverlayVertex]>(
+                    MAX_OVERLAY_VERTICES as u64,
+                )
+                .ok_or_else(|| {
+                    PresentationError::Pipeline("overlay vertex layout overflow".into())
+                })?,
+            )
+            .map_err(|error| PresentationError::Pipeline(error.to_string()))?;
+        let overlay_atlas = context
+            .resources()
+            .create_buffer(
+                &BufferCreateInfo {
+                    usage: BufferUsage::STORAGE_BUFFER,
+                    ..Default::default()
+                },
+                &AllocationCreateInfo {
+                    memory_type_filter: MemoryTypeFilter::PREFER_HOST
+                        | MemoryTypeFilter::HOST_SEQUENTIAL_WRITE,
+                    ..Default::default()
+                },
+                DeviceLayout::new_unsized::<[u32]>(MAX_OVERLAY_ATLAS_PIXELS as u64).ok_or_else(
+                    || PresentationError::Pipeline("overlay atlas layout overflow".into()),
+                )?,
+            )
+            .map_err(|error| PresentationError::Pipeline(error.to_string()))?;
+
         let mut task_graph = TaskGraph::new(context.resources());
+        task_graph.add_host_buffer_access(overlay_vertices, HostAccessType::Write);
+        task_graph.add_host_buffer_access(overlay_atlas, HostAccessType::Write);
         let virtual_swapchain = task_graph.add_swapchain(&SwapchainCreateInfo {
             image_format: format,
             image_color_space: color_space,
@@ -233,11 +441,36 @@ impl Presentation {
             )
             .buffer_access(source.cells, AccessTypes::FRAGMENT_SHADER_STORAGE_READ)
             .build();
+        let overlay_node = task_graph
+            .create_task_node(
+                "egui overlay",
+                QueueFamilyType::Graphics,
+                OverlayTask {
+                    pipeline: None,
+                    descriptor_set: None,
+                    vertices: overlay_vertices,
+                    atlas: overlay_atlas,
+                },
+            )
+            .framebuffer(framebuffer)
+            .color_attachment(
+                virtual_swapchain.current_image_id(),
+                AccessTypes::COLOR_ATTACHMENT_READ | AccessTypes::COLOR_ATTACHMENT_WRITE,
+                ImageLayoutType::Optimal,
+                &AttachmentInfo::default(),
+            )
+            .buffer_access(overlay_vertices, AccessTypes::VERTEX_SHADER_STORAGE_READ)
+            .buffer_access(overlay_atlas, AccessTypes::FRAGMENT_SHADER_STORAGE_READ)
+            .build();
+        task_graph
+            .add_edge(render_node, overlay_node)
+            .map_err(|error| PresentationError::GraphCompile(error.to_string()))?;
 
-        // SAFETY: the graph has one graphics node and one color-attachment
-        // write, so there are no unordered conflicting accesses. The selected
-        // queue supports graphics, belongs to this graph's device, and is also
-        // the presentation queue. The flight belongs to the same Resources.
+        // SAFETY: the explicit fullscreen -> overlay edge orders the only two
+        // graphics nodes and their shared color attachment; both storage reads
+        // and both graph-wide host writes are declared. The selected queue
+        // supports graphics, belongs to this graph's device, and is also the
+        // presentation queue. The flight belongs to the same Resources.
         let mut graph = unsafe {
             task_graph.compile(&CompileInfo {
                 queues: &[context.queue()],
@@ -281,6 +514,49 @@ impl Presentation {
         task.pipeline = Some(pipeline);
         task.descriptor_set = Some(descriptor_set);
 
+        let overlay_graph_node = graph
+            .task_node_mut(overlay_node)
+            .map_err(|_| PresentationError::MissingSubpass)?;
+        let overlay_subpass = overlay_graph_node
+            .subpass()
+            .cloned()
+            .ok_or(PresentationError::MissingSubpass)?;
+        let overlay_pipeline = create_overlay_pipeline(context, &overlay_subpass)?;
+        let physical_overlay_vertices = context
+            .resources()
+            .buffer(overlay_vertices)
+            .buffer()
+            .clone();
+        let physical_overlay_atlas = context.resources().buffer(overlay_atlas).buffer().clone();
+        let overlay_descriptor_set = DescriptorSet::new(
+            &allocator,
+            &overlay_pipeline.layout().set_layouts()[0],
+            &[
+                WriteDescriptorSet::buffer(
+                    0,
+                    &DescriptorBufferInfo {
+                        buffer: Some(&physical_overlay_vertices),
+                        ..Default::default()
+                    },
+                ),
+                WriteDescriptorSet::buffer(
+                    1,
+                    &DescriptorBufferInfo {
+                        buffer: Some(&physical_overlay_atlas),
+                        ..Default::default()
+                    },
+                ),
+            ],
+            &[],
+        )
+        .map_err(|error| PresentationError::Pipeline(error.to_string()))?;
+        let overlay_task = overlay_graph_node
+            .task_mut()
+            .downcast_mut::<OverlayTask>()
+            .ok_or(PresentationError::MissingSubpass)?;
+        overlay_task.pipeline = Some(overlay_pipeline);
+        overlay_task.descriptor_set = Some(overlay_descriptor_set);
+
         Ok(Self {
             device: context.device().clone(),
             resources: context.resources().clone(),
@@ -299,11 +575,17 @@ impl Presentation {
                     min_depth: 0.0,
                     max_depth: 1.0,
                 },
-                constants: sand_shared::SimPushConstants {
-                    width: source.width,
-                    height: source.height,
-                    ..Default::default()
+                constants: sand_shared::PresentationPushConstants {
+                    grid_width: source.width,
+                    grid_height: source.height,
+                    framebuffer_width: extent.unwrap_or([1, 1])[0],
+                    framebuffer_height: extent.unwrap_or([1, 1])[1],
+                    center_x: source.width as f32 * 0.5,
+                    center_y: source.height as f32 * 0.5,
+                    physical_pixels_per_cell: 1.0,
+                    reserved: 0.0,
                 },
+                overlay: PackedOverlayFrame::default(),
             },
             recreate_swapchain: swapchain.is_none(),
         })
@@ -314,7 +596,33 @@ impl Presentation {
         self.recreate_swapchain = true;
     }
 
-    /// Waits, records the fullscreen draw, submits it, and presents it.
+    /// Updates the camera used by subsequent presentation frames.
+    pub fn set_camera(&mut self, camera: PresentationCamera) -> Result<(), PresentationError> {
+        if !camera.center[0].is_finite()
+            || !camera.center[1].is_finite()
+            || !camera.physical_pixels_per_cell.is_finite()
+            || camera.physical_pixels_per_cell <= 0.0
+        {
+            return Err(PresentationError::InvalidCamera);
+        }
+        self.world.constants.center_x = camera.center[0];
+        self.world.constants.center_y = camera.center[1];
+        self.world.constants.physical_pixels_per_cell = camera.physical_pixels_per_cell;
+        Ok(())
+    }
+
+    /// Validates, atlas-packs, and retains an owned overlay for the next frame.
+    pub fn set_overlay_frame(&mut self, frame: OverlayFrame) -> Result<(), OverlayError> {
+        self.world.overlay = pack_overlay_frame(frame)?;
+        Ok(())
+    }
+
+    /// Clears all overlay draws while retaining the fixed GPU allocations.
+    pub fn clear_overlay(&mut self) {
+        self.world.overlay = PackedOverlayFrame::default();
+    }
+
+    /// Waits, records cell and overlay draws, submits them, and presents.
     pub fn render(
         &mut self,
         requested_extent: [u32; 2],
@@ -336,6 +644,17 @@ impl Presentation {
                 RecreateOutcome::ZeroExtent => return Ok(FrameOutcome::SkippedZeroExtent),
                 RecreateOutcome::OutOfDate => return Ok(FrameOutcome::SwapchainOutOfDate),
             }
+        }
+        let actual_extent = [
+            self.world.constants.framebuffer_width,
+            self.world.constants.framebuffer_height,
+        ];
+        if !self.world.overlay.draws.is_empty() && self.world.overlay.source_extent != actual_extent
+        {
+            return Err(PresentationError::OverlayExtent {
+                prepared: self.world.overlay.source_extent,
+                actual: actual_extent,
+            });
         }
         let swapchain = self
             .swapchain
@@ -439,9 +758,177 @@ impl Presentation {
             return Ok(RecreateOutcome::OutOfDate);
         };
         self.world.viewport.extent = extent.map(|value| value as f32);
+        self.world.constants.framebuffer_width = extent[0];
+        self.world.constants.framebuffer_height = extent[1];
         self.recreate_swapchain = false;
         Ok(RecreateOutcome::Ready)
     }
+}
+
+#[derive(Clone, Copy)]
+struct AtlasPlacement {
+    origin: [u32; 2],
+    size: [u32; 2],
+    filter: OverlayFilter,
+}
+
+fn pack_overlay_frame(frame: OverlayFrame) -> Result<PackedOverlayFrame, OverlayError> {
+    if !frame.pixels_per_point.is_finite()
+        || frame.pixels_per_point <= 0.0
+        || frame.framebuffer_extent.contains(&0)
+    {
+        return Err(OverlayError::InvalidFrame);
+    }
+    if frame.vertices.len() > MAX_OVERLAY_VERTICES {
+        return Err(OverlayError::VertexCapacity {
+            requested: frame.vertices.len(),
+            limit: MAX_OVERLAY_VERTICES,
+        });
+    }
+
+    let mut textures = frame.textures.iter().collect::<Vec<_>>();
+    textures.sort_by_key(|texture| texture.id);
+    let mut placements = BTreeMap::new();
+    let mut cursor = [0_u32, 0_u32];
+    let mut row_height = 0_u32;
+    for texture in &textures {
+        let expected = (texture.size[0] as usize)
+            .checked_mul(texture.size[1] as usize)
+            .and_then(|pixels| pixels.checked_mul(4));
+        if texture.size.contains(&0) || expected != Some(texture.rgba8.len()) {
+            return Err(OverlayError::InvalidTexturePixels(texture.id));
+        }
+        if placements.contains_key(&texture.id) {
+            return Err(OverlayError::InvalidTexture(texture.id));
+        }
+        let allocated = [
+            texture.size[0].checked_add(2),
+            texture.size[1].checked_add(2),
+        ];
+        let (Some(width), Some(height)) = (allocated[0], allocated[1]) else {
+            return Err(OverlayError::AtlasCapacity {
+                side: OVERLAY_ATLAS_SIDE,
+            });
+        };
+        if width > OVERLAY_ATLAS_SIDE || height > OVERLAY_ATLAS_SIDE {
+            return Err(OverlayError::AtlasCapacity {
+                side: OVERLAY_ATLAS_SIDE,
+            });
+        }
+        if cursor[0] + width > OVERLAY_ATLAS_SIDE {
+            cursor[0] = 0;
+            cursor[1] = cursor[1]
+                .checked_add(row_height)
+                .ok_or(OverlayError::AtlasCapacity {
+                    side: OVERLAY_ATLAS_SIDE,
+                })?;
+            row_height = 0;
+        }
+        if cursor[1] + height > OVERLAY_ATLAS_SIDE {
+            return Err(OverlayError::AtlasCapacity {
+                side: OVERLAY_ATLAS_SIDE,
+            });
+        }
+        placements.insert(
+            texture.id,
+            AtlasPlacement {
+                origin: [cursor[0] + 1, cursor[1] + 1],
+                size: texture.size,
+                filter: texture.filter,
+            },
+        );
+        cursor[0] += width;
+        row_height = row_height.max(height);
+    }
+    let atlas_height = (cursor[1] + row_height).max(1);
+    let mut atlas = vec![0_u32; OVERLAY_ATLAS_SIDE as usize * atlas_height as usize];
+    for texture in textures {
+        let placement = placements[&texture.id];
+        for dy in 0..placement.size[1] + 2 {
+            let source_y = dy.saturating_sub(1).min(placement.size[1] - 1);
+            for dx in 0..placement.size[0] + 2 {
+                let source_x = dx.saturating_sub(1).min(placement.size[0] - 1);
+                let source = ((source_y * placement.size[0] + source_x) * 4) as usize;
+                let destination_x = placement.origin[0] - 1 + dx;
+                let destination_y = placement.origin[1] - 1 + dy;
+                let destination = (destination_y * OVERLAY_ATLAS_SIDE + destination_x) as usize;
+                atlas[destination] = u32::from_le_bytes(
+                    texture.rgba8[source..source + 4]
+                        .try_into()
+                        .expect("validated RGBA texel"),
+                );
+            }
+        }
+    }
+
+    let mut vertices = frame
+        .vertices
+        .iter()
+        .map(|vertex| sand_shared::OverlayVertex {
+            position_points: vertex.position_points,
+            atlas_uv: vertex.uv,
+            color_rgba8: u32::from_le_bytes(vertex.color_srgba_premultiplied),
+        })
+        .collect::<Vec<_>>();
+    let mut owners = vec![None; vertices.len()];
+    let mut draws = Vec::with_capacity(frame.draws.len());
+    for draw in frame.draws {
+        let start = draw.vertices.start as usize;
+        let end = draw.vertices.end as usize;
+        let placement = placements
+            .get(&draw.texture_id)
+            .copied()
+            .ok_or(OverlayError::InvalidTexture(draw.texture_id))?;
+        let scissor_end = [
+            draw.scissor_offset[0].checked_add(draw.scissor_extent[0]),
+            draw.scissor_offset[1].checked_add(draw.scissor_extent[1]),
+        ];
+        if start > end
+            || end > vertices.len()
+            || !(end - start).is_multiple_of(3)
+            || scissor_end[0].is_none_or(|value| value > frame.framebuffer_extent[0])
+            || scissor_end[1].is_none_or(|value| value > frame.framebuffer_extent[1])
+        {
+            return Err(OverlayError::InvalidGeometry);
+        }
+        for index in start..end {
+            let input = frame.vertices[index];
+            if !input.position_points[0].is_finite()
+                || !input.position_points[1].is_finite()
+                || !input.uv[0].is_finite()
+                || !input.uv[1].is_finite()
+                || owners[index].is_some_and(|owner| owner != draw.texture_id)
+            {
+                return Err(OverlayError::InvalidGeometry);
+            }
+            owners[index] = Some(draw.texture_id);
+            let uv = [input.uv[0].clamp(0.0, 1.0), input.uv[1].clamp(0.0, 1.0)];
+            vertices[index].atlas_uv = [
+                (placement.origin[0] as f32 + uv[0] * placement.size[0] as f32)
+                    / OVERLAY_ATLAS_SIDE as f32,
+                (placement.origin[1] as f32 + uv[1] * placement.size[1] as f32)
+                    / atlas_height as f32,
+            ];
+        }
+        if start != end && !draw.scissor_extent.contains(&0) {
+            draws.push(PackedOverlayDraw {
+                vertices: draw.vertices,
+                scissor: Scissor {
+                    offset: draw.scissor_offset,
+                    extent: draw.scissor_extent,
+                },
+                linear_filter: placement.filter == OverlayFilter::Linear,
+            });
+        }
+    }
+    Ok(PackedOverlayFrame {
+        source_extent: frame.framebuffer_extent,
+        pixels_per_point: frame.pixels_per_point,
+        atlas_extent: [OVERLAY_ATLAS_SIDE, atlas_height],
+        atlas,
+        vertices,
+        draws,
+    })
 }
 
 fn choose_extent(
@@ -548,6 +1035,57 @@ fn create_pipeline(
     .map_err(|error| PresentationError::Pipeline(error.to_string()))
 }
 
+fn create_overlay_pipeline(
+    context: &GpuContext,
+    subpass: &Subpass,
+) -> Result<Arc<GraphicsPipeline>, PresentationError> {
+    let module = load_shader_module(context.device())
+        .map_err(|error| PresentationError::Shader(error.to_string()))?;
+    let vertex = module
+        .entry_point("overlay_vertex")
+        .ok_or_else(|| PresentationError::Shader("missing overlay_vertex entry point".into()))?;
+    let fragment = module
+        .entry_point("overlay_fragment")
+        .ok_or_else(|| PresentationError::Shader("missing overlay_fragment entry point".into()))?;
+    let stages = [
+        PipelineShaderStageCreateInfo::new(&vertex),
+        PipelineShaderStageCreateInfo::new(&fragment),
+    ];
+    let layout = PipelineLayout::from_stages(context.device(), &stages)
+        .map_err(|error| PresentationError::Pipeline(error.to_string()))?;
+    let premultiplied = AttachmentBlend {
+        src_color_blend_factor: BlendFactor::One,
+        dst_color_blend_factor: BlendFactor::OneMinusSrcAlpha,
+        color_blend_op: BlendOp::Add,
+        src_alpha_blend_factor: BlendFactor::One,
+        dst_alpha_blend_factor: BlendFactor::OneMinusSrcAlpha,
+        alpha_blend_op: BlendOp::Add,
+    };
+    GraphicsPipeline::new(
+        context.device(),
+        None,
+        &GraphicsPipelineCreateInfo {
+            stages: &stages,
+            vertex_input_state: Some(&VertexInputState::default()),
+            input_assembly_state: Some(&InputAssemblyState::default()),
+            viewport_state: Some(&ViewportState::default()),
+            rasterization_state: Some(&RasterizationState::default()),
+            multisample_state: Some(&MultisampleState::default()),
+            color_blend_state: Some(&ColorBlendState {
+                attachments: &[ColorBlendAttachmentState {
+                    blend: Some(premultiplied),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }),
+            dynamic_state: &[DynamicState::Viewport, DynamicState::Scissor],
+            subpass: Some(subpass.into()),
+            ..GraphicsPipelineCreateInfo::new(&layout)
+        },
+    )
+    .map_err(|error| PresentationError::Pipeline(error.to_string()))
+}
+
 struct FullscreenTask {
     pipeline: Option<Arc<GraphicsPipeline>>,
     descriptor_set: Option<Arc<DescriptorSet>>,
@@ -603,11 +1141,98 @@ impl Task for FullscreenTask {
     }
 }
 
+struct OverlayTask {
+    pipeline: Option<Arc<GraphicsPipeline>>,
+    descriptor_set: Option<Arc<DescriptorSet>>,
+    vertices: Id<vulkano::buffer::Buffer>,
+    atlas: Id<vulkano::buffer::Buffer>,
+}
+
+impl Task for OverlayTask {
+    type World = PresentationWorld;
+
+    unsafe fn execute(
+        &self,
+        command_buffer: &mut RecordingCommandBuffer<'_>,
+        task_context: &mut TaskContext<'_>,
+        world: &Self::World,
+    ) -> TaskResult {
+        let overlay = &world.overlay;
+        if overlay.draws.is_empty() {
+            return Ok(());
+        }
+        let vertex_bytes = std::mem::size_of_val(overlay.vertices.as_slice()) as u64;
+        task_context
+            .write_buffer::<[sand_shared::OverlayVertex]>(self.vertices, ..vertex_bytes)
+            .copy_from_slice(&overlay.vertices);
+        let atlas_bytes = std::mem::size_of_val(overlay.atlas.as_slice()) as u64;
+        task_context
+            .write_buffer::<[u32]>(self.atlas, ..atlas_bytes)
+            .copy_from_slice(&overlay.atlas);
+
+        let pipeline = self
+            .pipeline
+            .as_ref()
+            .expect("overlay pipeline installed after graph compilation");
+        // SAFETY: the pipeline belongs to this compiled subpass and all dynamic
+        // state is supplied below before each draw.
+        unsafe { command_buffer.bind_pipeline_graphics(pipeline) };
+        // SAFETY: viewport zero is dynamic and exactly matches the target.
+        unsafe { command_buffer.set_viewport(0, slice::from_ref(&world.viewport)) };
+        let descriptor_set = self
+            .descriptor_set
+            .as_ref()
+            .expect("overlay descriptor installed with pipeline");
+        // SAFETY: both full-range storage descriptors name the exact physical
+        // buffers represented by this task's declared storage-read IDs.
+        unsafe {
+            command_buffer.as_raw().bind_descriptor_sets(
+                PipelineBindPoint::Graphics,
+                pipeline.layout(),
+                0,
+                &[descriptor_set.as_raw()],
+                &[],
+            )
+        };
+        for draw in &overlay.draws {
+            let constants = sand_shared::OverlayPushConstants {
+                framebuffer_width: world.constants.framebuffer_width,
+                framebuffer_height: world.constants.framebuffer_height,
+                atlas_width: overlay.atlas_extent[0],
+                atlas_height: overlay.atlas_extent[1],
+                pixels_per_point: overlay.pixels_per_point,
+                linear_filter: u32::from(draw.linear_filter),
+                reserved0: 0,
+                reserved1: 0,
+            };
+            // SAFETY: the reflected 32-byte range is shared by both overlay stages.
+            unsafe { command_buffer.push_constants(pipeline.layout(), 0, &constants) };
+            // SAFETY: the prevalidated physical scissor is nonempty and lies
+            // completely inside the current framebuffer.
+            unsafe { command_buffer.set_scissor(0, slice::from_ref(&draw.scissor)) };
+            // SAFETY: app preparation expanded a triangle list; this range was
+            // validated against the uploaded storage prefix and vertex_index
+            // directly indexes that same prefix.
+            unsafe {
+                command_buffer.draw(
+                    draw.vertices.end - draw.vertices.start,
+                    1,
+                    draw.vertices.start,
+                    0,
+                )
+            };
+        }
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
 
-    use sand_shared::{EditCell, MaterialId, SimPushConstants};
+    use sand_shared::{
+        EditCell, MaterialId, PRESENTATION_BACKGROUND_RGBA8, PresentationPushConstants,
+    };
     use vulkano::{
         buffer::{BufferCreateInfo, BufferUsage},
         descriptor_set::{
@@ -629,9 +1254,84 @@ mod tests {
     use crate::{EditBatch, SimulationConfig};
 
     use super::{
-        FullscreenTask, GpuContext, GpuSimulation, PresentationWorld, choose_extent,
-        create_pipeline,
+        FullscreenTask, GpuContext, GpuSimulation, OverlayDraw, OverlayError, OverlayFilter,
+        OverlayFrame, OverlayInputVertex, OverlayTask, OverlayTexture, OverlayTextureId,
+        PackedOverlayFrame, PresentationWorld, choose_extent, create_overlay_pipeline,
+        create_pipeline, pack_overlay_frame,
     };
+
+    fn overlay_triangle() -> OverlayFrame {
+        OverlayFrame {
+            pixels_per_point: 2.0,
+            framebuffer_extent: [20, 10],
+            textures: vec![OverlayTexture {
+                id: OverlayTextureId::Managed(0),
+                size: [1, 1],
+                rgba8: vec![10, 20, 30, 128],
+                filter: OverlayFilter::Linear,
+            }],
+            vertices: vec![
+                OverlayInputVertex {
+                    position_points: [1.0, 1.0],
+                    uv: [0.0, 0.0],
+                    color_srgba_premultiplied: [255; 4],
+                },
+                OverlayInputVertex {
+                    position_points: [4.0, 1.0],
+                    uv: [1.0, 0.0],
+                    color_srgba_premultiplied: [255; 4],
+                },
+                OverlayInputVertex {
+                    position_points: [1.0, 4.0],
+                    uv: [0.0, 1.0],
+                    color_srgba_premultiplied: [255; 4],
+                },
+            ],
+            draws: vec![OverlayDraw {
+                texture_id: OverlayTextureId::Managed(0),
+                vertices: 0..3,
+                scissor_offset: [2, 1],
+                scissor_extent: [8, 7],
+            }],
+        }
+    }
+
+    #[test]
+    fn overlay_pack_is_bounded_deterministic_and_guttered() {
+        let packed = pack_overlay_frame(overlay_triangle()).unwrap();
+        assert_eq!(packed.source_extent, [20, 10]);
+        assert_eq!(packed.pixels_per_point, 2.0);
+        assert_eq!(packed.atlas_extent, [4096, 3]);
+        assert_eq!(packed.atlas[0], u32::from_le_bytes([10, 20, 30, 128]));
+        assert_eq!(packed.atlas[1], packed.atlas[0]);
+        assert_eq!(packed.atlas[4096], packed.atlas[0]);
+        assert_eq!(packed.draws.len(), 1);
+        assert!(packed.draws[0].linear_filter);
+        assert_eq!(packed.draws[0].scissor.offset, [2, 1]);
+        assert_eq!(packed.draws[0].vertices, 0..3);
+        assert_eq!(packed.vertices[0].position_points, [1.0, 1.0]);
+        assert_eq!(packed.vertices[0].color_rgba8, u32::MAX);
+        assert_eq!(packed.vertices[0].atlas_uv, [1.0 / 4096.0, 1.0 / 3.0]);
+    }
+
+    #[test]
+    fn overlay_pack_rejects_bad_pixels_and_scissors() {
+        let mut bad_pixels = overlay_triangle();
+        bad_pixels.textures[0].rgba8.pop();
+        assert_eq!(
+            pack_overlay_frame(bad_pixels),
+            Err(OverlayError::InvalidTexturePixels(
+                OverlayTextureId::Managed(0)
+            ))
+        );
+
+        let mut bad_scissor = overlay_triangle();
+        bad_scissor.draws[0].scissor_extent = [19, 10];
+        assert_eq!(
+            pack_overlay_frame(bad_scissor),
+            Err(OverlayError::InvalidGeometry)
+        );
+    }
 
     #[test]
     fn extent_uses_surface_fixed_size() {
@@ -739,8 +1439,38 @@ mod tests {
                 DeviceLayout::new_unsized::<[u8]>((WIDTH * HEIGHT * 4) as u64).unwrap(),
             )
             .expect("pixel readback");
+        let overlay_vertices = resources
+            .create_buffer(
+                &BufferCreateInfo {
+                    usage: BufferUsage::STORAGE_BUFFER,
+                    ..Default::default()
+                },
+                &AllocationCreateInfo {
+                    memory_type_filter: MemoryTypeFilter::PREFER_HOST
+                        | MemoryTypeFilter::HOST_SEQUENTIAL_WRITE,
+                    ..Default::default()
+                },
+                DeviceLayout::new_unsized::<[sand_shared::OverlayVertex]>(6).unwrap(),
+            )
+            .expect("overlay vertices");
+        let overlay_atlas = resources
+            .create_buffer(
+                &BufferCreateInfo {
+                    usage: BufferUsage::STORAGE_BUFFER,
+                    ..Default::default()
+                },
+                &AllocationCreateInfo {
+                    memory_type_filter: MemoryTypeFilter::PREFER_HOST
+                        | MemoryTypeFilter::HOST_SEQUENTIAL_WRITE,
+                    ..Default::default()
+                },
+                DeviceLayout::new_unsized::<[u32]>(4096 * 3).unwrap(),
+            )
+            .expect("overlay atlas");
 
         let mut task_graph = TaskGraph::new(resources);
+        task_graph.add_host_buffer_access(overlay_vertices, HostAccessType::Write);
+        task_graph.add_host_buffer_access(overlay_atlas, HostAccessType::Write);
         let virtual_target = task_graph.add_image(&ImageCreateInfo {
             format: Format::R8G8B8A8_UNORM,
             extent: [WIDTH, HEIGHT, 1],
@@ -770,8 +1500,31 @@ mod tests {
             )
             .buffer_access(source.cells, AccessTypes::FRAGMENT_SHADER_STORAGE_READ)
             .build();
-        // SAFETY: the graph has one graphics node; its image write and cell
-        // fragment read are complete, compatible declarations on this context.
+        let overlay_node = task_graph
+            .create_task_node(
+                "offscreen overlay",
+                QueueFamilyType::Graphics,
+                OverlayTask {
+                    pipeline: None,
+                    descriptor_set: None,
+                    vertices: overlay_vertices,
+                    atlas: overlay_atlas,
+                },
+            )
+            .framebuffer(framebuffer)
+            .color_attachment(
+                virtual_target,
+                AccessTypes::COLOR_ATTACHMENT_READ | AccessTypes::COLOR_ATTACHMENT_WRITE,
+                ImageLayoutType::Optimal,
+                &AttachmentInfo::default(),
+            )
+            .buffer_access(overlay_vertices, AccessTypes::VERTEX_SHADER_STORAGE_READ)
+            .buffer_access(overlay_atlas, AccessTypes::FRAGMENT_SHADER_STORAGE_READ)
+            .build();
+        task_graph.add_edge(render_node, overlay_node).unwrap();
+        // SAFETY: the explicit edge orders both graphics nodes; image
+        // read/write, cell/overlay storage reads, and both host writes are
+        // complete compatible declarations on this context.
         let mut graph = unsafe {
             task_graph.compile(&CompileInfo {
                 queues: &[context.queue()],
@@ -805,18 +1558,56 @@ mod tests {
         let task = node.task_mut().downcast_mut::<FullscreenTask>().unwrap();
         task.pipeline = Some(pipeline);
         task.descriptor_set = Some(descriptor_set);
-        let world = PresentationWorld {
+        let overlay_graph_node = graph.task_node_mut(overlay_node).unwrap();
+        let overlay_subpass = overlay_graph_node.subpass().unwrap().clone();
+        let overlay_pipeline =
+            create_overlay_pipeline(&context, &overlay_subpass).expect("overlay pipeline");
+        let overlay_descriptor = DescriptorSet::new(
+            &allocator,
+            &overlay_pipeline.layout().set_layouts()[0],
+            &[
+                WriteDescriptorSet::buffer(
+                    0,
+                    &DescriptorBufferInfo {
+                        buffer: Some(&resources.buffer(overlay_vertices).buffer().clone()),
+                        ..Default::default()
+                    },
+                ),
+                WriteDescriptorSet::buffer(
+                    1,
+                    &DescriptorBufferInfo {
+                        buffer: Some(&resources.buffer(overlay_atlas).buffer().clone()),
+                        ..Default::default()
+                    },
+                ),
+            ],
+            &[],
+        )
+        .expect("overlay descriptor");
+        let overlay_task = overlay_graph_node
+            .task_mut()
+            .downcast_mut::<OverlayTask>()
+            .unwrap();
+        overlay_task.pipeline = Some(overlay_pipeline);
+        overlay_task.descriptor_set = Some(overlay_descriptor);
+        let mut world = PresentationWorld {
             viewport: vulkano::pipeline::graphics::viewport::Viewport {
                 offset: [0.0, 0.0],
                 extent: [WIDTH as f32, HEIGHT as f32],
                 min_depth: 0.0,
                 max_depth: 1.0,
             },
-            constants: SimPushConstants {
-                width: WIDTH,
-                height: HEIGHT,
-                ..Default::default()
+            constants: PresentationPushConstants {
+                grid_width: WIDTH,
+                grid_height: HEIGHT,
+                framebuffer_width: WIDTH,
+                framebuffer_height: HEIGHT,
+                center_x: WIDTH as f32 * 0.5,
+                center_y: HEIGHT as f32 * 0.5,
+                physical_pixels_per_cell: 1.0,
+                reserved: 0.0,
             },
+            overlay: PackedOverlayFrame::default(),
         };
 
         let pixels = execute_offscreen(&context, &graph, &world, virtual_target, target, readback);
@@ -825,6 +1616,72 @@ mod tests {
             .flat_map(|&material| hard_coded_color(material).to_le_bytes())
             .collect();
         assert_eq!(pixels, expected, "palette or row-major orientation drift");
+
+        world.constants.center_x = 1.0;
+        world.constants.center_y = 1.0;
+        world.constants.physical_pixels_per_cell = 2.0;
+        let camera_pixels =
+            execute_offscreen(&context, &graph, &world, virtual_target, target, readback);
+        assert_eq!(
+            &camera_pixels[..4],
+            &PRESENTATION_BACKGROUND_RGBA8.to_le_bytes(),
+            "camera must draw the fixed background outside the grid",
+        );
+        assert_eq!(
+            &camera_pixels[((WIDTH + 7) * 4) as usize..][..4],
+            &hard_coded_color(MaterialId::Metal).to_le_bytes(),
+            "camera center must sample the expected row-major cell",
+        );
+        world.constants.center_x = WIDTH as f32 * 0.5;
+        world.constants.center_y = HEIGHT as f32 * 0.5;
+        world.constants.physical_pixels_per_cell = 1.0;
+
+        world.overlay = pack_overlay_frame(OverlayFrame {
+            pixels_per_point: 1.0,
+            framebuffer_extent: [WIDTH, HEIGHT],
+            textures: vec![OverlayTexture {
+                id: OverlayTextureId::Managed(0),
+                size: [1, 1],
+                rgba8: vec![128, 0, 0, 128],
+                filter: OverlayFilter::Nearest,
+            }],
+            vertices: vec![
+                overlay_vertex([0.0, 0.0]),
+                overlay_vertex([4.0, 0.0]),
+                overlay_vertex([0.0, 3.0]),
+                overlay_vertex([0.0, 3.0]),
+                overlay_vertex([4.0, 0.0]),
+                overlay_vertex([4.0, 3.0]),
+            ],
+            draws: vec![OverlayDraw {
+                texture_id: OverlayTextureId::Managed(0),
+                vertices: 0..6,
+                scissor_offset: [1, 0],
+                scissor_extent: [2, HEIGHT],
+            }],
+        })
+        .unwrap();
+        let overlay_pixels =
+            execute_offscreen(&context, &graph, &world, virtual_target, target, readback);
+        assert_eq!(&overlay_pixels[..4], &pixels[..4], "scissor left edge");
+        assert_eq!(
+            &overlay_pixels[(3 * 4) as usize..][..4],
+            &pixels[(3 * 4) as usize..][..4],
+            "scissor right edge",
+        );
+        let destination = hard_coded_color(MaterialId::Stone).to_le_bytes();
+        let expected_blend = [
+            128_u8.saturating_add(((destination[0] as u16 * 127 + 127) / 255) as u8),
+            ((destination[1] as u16 * 127 + 127) / 255) as u8,
+            ((destination[2] as u16 * 127 + 127) / 255) as u8,
+            255,
+        ];
+        assert_eq!(
+            &overlay_pixels[4..8],
+            &expected_blend,
+            "premultiplied atlas sample must blend over cells",
+        );
+        world.overlay = PackedOverlayFrame::default();
 
         simulation
             .step(&EditBatch {
@@ -858,6 +1715,14 @@ mod tests {
             MaterialId::Oil => 0xFF23_7DB9,
             MaterialId::Smoke => 0xBE8C_827D,
             _ => 0xFFFF_00FF,
+        }
+    }
+
+    fn overlay_vertex(position_points: [f32; 2]) -> OverlayInputVertex {
+        OverlayInputVertex {
+            position_points,
+            uv: [0.5, 0.5],
+            color_srgba_premultiplied: [255; 4],
         }
     }
 

@@ -21,6 +21,16 @@
   },
   {
     "source_path": "../../assets/shaders/generated/sand_shaders.spv",
+    "entry_point": "overlay_fragment",
+    "wgsl_entry_point": "overlay_fragment"
+  },
+  {
+    "source_path": "../../assets/shaders/generated/sand_shaders.spv",
+    "entry_point": "overlay_vertex",
+    "wgsl_entry_point": "overlay_vertex"
+  },
+  {
+    "source_path": "../../assets/shaders/generated/sand_shaders.spv",
     "entry_point": "present_cells_fragment",
     "wgsl_entry_point": "present_cells_fragment"
   },

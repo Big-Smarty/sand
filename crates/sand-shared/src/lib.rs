@@ -230,6 +230,113 @@ pub struct SimPushConstants {
     pub reserved1: u32,
 }
 
+/// Push constants used by direct camera-aware cell presentation.
+///
+/// Camera coordinates are expressed in grid-cell units: `[0, 0]` is the
+/// top-left grid corner and the center of cell `(x, y)` is
+/// `(x + 0.5, y + 0.5)`. Framebuffer dimensions and zoom are physical pixels,
+/// deliberately keeping operating-system and egui logical scaling out of the
+/// shader ABI.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Pod, Zeroable)]
+pub struct PresentationPushConstants {
+    /// Authoritative grid width in cells.
+    pub grid_width: u32,
+    /// Authoritative grid height in cells.
+    pub grid_height: u32,
+    /// Current color-target width in physical pixels.
+    pub framebuffer_width: u32,
+    /// Current color-target height in physical pixels.
+    pub framebuffer_height: u32,
+    /// Camera center x coordinate in cell units.
+    pub center_x: f32,
+    /// Camera center y coordinate in cell units.
+    pub center_y: f32,
+    /// Uniform camera scale in physical pixels per cell.
+    pub physical_pixels_per_cell: f32,
+    /// Reserved ABI field; must be zero.
+    pub reserved: f32,
+}
+
+/// One expanded egui overlay vertex consumed from storage binding 0.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Pod, Zeroable)]
+pub struct OverlayVertex {
+    /// Position in egui logical points.
+    pub position_points: [f32; 2],
+    /// Normalized coordinates in the packed overlay atlas.
+    pub atlas_uv: [f32; 2],
+    /// Premultiplied sRGBA8 as `r | g << 8 | b << 16 | a << 24`.
+    pub color_rgba8: u32,
+}
+
+/// Push constants shared by overlay vertex and fragment entry points.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Pod, Zeroable)]
+pub struct OverlayPushConstants {
+    /// Physical framebuffer width.
+    pub framebuffer_width: u32,
+    /// Physical framebuffer height.
+    pub framebuffer_height: u32,
+    /// Packed atlas width.
+    pub atlas_width: u32,
+    /// Packed atlas height.
+    pub atlas_height: u32,
+    /// Physical pixels per egui logical point.
+    pub pixels_per_point: f32,
+    /// Zero for nearest sampling and one for bilinear sampling.
+    pub linear_filter: u32,
+    /// Reserved ABI field.
+    pub reserved0: u32,
+    /// Reserved ABI field.
+    pub reserved1: u32,
+}
+
+/// Packed RGBA8 color used for pixels whose camera sample lies outside the grid.
+pub const PRESENTATION_BACKGROUND_RGBA8: u32 = 0xFF0F_0A08;
+
+/// Sentinel returned by [`presentation_cell_index`] for a sample outside the grid.
+pub const PRESENTATION_OUTSIDE_GRID: u32 = u32::MAX;
+
+/// Maps a physical framebuffer position to a row-major cell index.
+///
+/// `physical_position` is measured from the top-left target corner. Fragment
+/// shaders pass the interpolated position of the pixel sample; host tests and
+/// picking code should normally pass physical pixel centers `(x + 0.5, y + 0.5)`.
+/// Invalid camera values and positions outside the grid return
+/// [`PRESENTATION_OUTSIDE_GRID`]. Valid simulation grids contain at most
+/// `u32::MAX` cells, so their greatest index is strictly below the sentinel.
+pub fn presentation_cell_index(
+    constants: &PresentationPushConstants,
+    physical_position: [f32; 2],
+) -> u32 {
+    let scale = constants.physical_pixels_per_cell;
+    if constants.grid_width == 0
+        || constants.grid_height == 0
+        || constants.framebuffer_width == 0
+        || constants.framebuffer_height == 0
+        || scale <= 0.0
+        || scale > f32::MAX
+        || scale.is_nan()
+    {
+        return PRESENTATION_OUTSIDE_GRID;
+    }
+    let world_x = constants.center_x
+        + (physical_position[0] - constants.framebuffer_width as f32 * 0.5) / scale;
+    let world_y = constants.center_y
+        + (physical_position[1] - constants.framebuffer_height as f32 * 0.5) / scale;
+    if world_x.is_nan()
+        || world_y.is_nan()
+        || world_x < 0.0
+        || world_y < 0.0
+        || world_x >= constants.grid_width as f32
+        || world_y >= constants.grid_height as f32
+    {
+        return PRESENTATION_OUTSIDE_GRID;
+    }
+    world_y as u32 * constants.grid_width + world_x as u32
+}
+
 /// A host-generated cell edit.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, Pod, Zeroable)]
@@ -455,12 +562,90 @@ mod tests {
         assert_eq!(MATERIAL_METADATA_BYTES, 16);
         assert_eq!(DEBUG_COUNTERS_BYTES, 60);
         assert_eq!(core::mem::size_of::<SimPushConstants>(), 32);
+        assert_eq!(core::mem::size_of::<PresentationPushConstants>(), 32);
+        assert_eq!(core::mem::size_of::<OverlayVertex>(), 20);
+        assert_eq!(core::mem::size_of::<OverlayPushConstants>(), 32);
         assert_eq!(core::mem::size_of::<EditCell>(), 16);
         assert_eq!(core::mem::align_of::<MaterialMetadata>(), 4);
         assert_eq!(core::mem::offset_of!(MaterialMetadata, behavior), 0);
         assert_eq!(core::mem::offset_of!(MaterialMetadata, density), 4);
         assert_eq!(core::mem::offset_of!(MaterialMetadata, dispersion), 8);
         assert_eq!(core::mem::offset_of!(MaterialMetadata, color_rgba8), 12);
+        assert_eq!(
+            core::mem::offset_of!(PresentationPushConstants, grid_width),
+            0
+        );
+        assert_eq!(
+            core::mem::offset_of!(PresentationPushConstants, framebuffer_width),
+            8
+        );
+        assert_eq!(
+            core::mem::offset_of!(PresentationPushConstants, center_x),
+            16
+        );
+        assert_eq!(
+            core::mem::offset_of!(PresentationPushConstants, physical_pixels_per_cell),
+            24
+        );
+        assert_eq!(core::mem::offset_of!(OverlayVertex, atlas_uv), 8);
+        assert_eq!(core::mem::offset_of!(OverlayVertex, color_rgba8), 16);
+        assert_eq!(
+            core::mem::offset_of!(OverlayPushConstants, pixels_per_point),
+            16
+        );
+    }
+
+    #[test]
+    fn presentation_camera_maps_pixel_centers_and_background_exactly() {
+        let constants = PresentationPushConstants {
+            grid_width: 4,
+            grid_height: 3,
+            framebuffer_width: 8,
+            framebuffer_height: 6,
+            center_x: 2.0,
+            center_y: 1.5,
+            physical_pixels_per_cell: 2.0,
+            reserved: 0.0,
+        };
+        assert_eq!(presentation_cell_index(&constants, [0.5, 0.5]), 0);
+        assert_eq!(presentation_cell_index(&constants, [2.5, 0.5]), 1);
+        assert_eq!(presentation_cell_index(&constants, [6.5, 4.5]), 11);
+        assert_eq!(
+            presentation_cell_index(&constants, [-0.5, 0.5]),
+            PRESENTATION_OUTSIDE_GRID
+        );
+
+        let panned = PresentationPushConstants {
+            center_x: 0.5,
+            center_y: 0.5,
+            ..constants
+        };
+        assert_eq!(presentation_cell_index(&panned, [3.5, 2.5]), 0);
+        assert_eq!(
+            presentation_cell_index(&panned, [0.5, 0.5]),
+            PRESENTATION_OUTSIDE_GRID
+        );
+    }
+
+    #[test]
+    fn presentation_camera_rejects_invalid_scale() {
+        let mut constants = PresentationPushConstants {
+            grid_width: 1,
+            grid_height: 1,
+            framebuffer_width: 1,
+            framebuffer_height: 1,
+            center_x: 0.5,
+            center_y: 0.5,
+            physical_pixels_per_cell: 1.0,
+            reserved: 0.0,
+        };
+        for invalid in [0.0, -1.0, f32::NAN, f32::INFINITY] {
+            constants.physical_pixels_per_cell = invalid;
+            assert_eq!(
+                presentation_cell_index(&constants, [0.5, 0.5]),
+                PRESENTATION_OUTSIDE_GRID
+            );
+        }
     }
 
     #[test]

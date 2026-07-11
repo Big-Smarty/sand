@@ -9,6 +9,7 @@ rust-version.workspace = true
 sand-shared = { path = "../sand-shared" }
 anyhow.workspace = true
 bytemuck.workspace = true
+png.workspace = true
 raw-window-handle.workspace = true
 thiserror.workspace = true
 tracing.workspace = true

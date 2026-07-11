@@ -4,9 +4,9 @@ Last updated: 2026-07-11
 
 ## Overall
 
-- Completed roadmap phases: 4 of 10 (40%).
-- Next phase: Phase 5 — interactive sandbox and persistence.
-- Release state: pre-alpha; no playable simulation yet.
+- Completed roadmap phases: 5 of 10 (50%).
+- Next phase: Phase 6 — thermal phases and combustion.
+- Release state: pre-alpha interactive sandbox.
 - Working tree expectation: clean after each verified commit.
 
 ## Available now
@@ -29,15 +29,15 @@ Last updated: 2026-07-11
 - Generic race-free powder/liquid/gas motion with an independently implemented scalar oracle and validation-enabled settling/layering/basin/gas-rise gates.
 - Exact 14-ID plus invalid GPU debug counters, including reset verification and nonzero complete-Cell payload conservation.
 - Direct nearest-cell presentation from authoritative storage, an exact offscreen pixel/orientation/edit test, and a live validation-clean 320×180 demo scene.
+- A frozen camera-aware presentation ABI with validated grid-space center, physical-pixel zoom, current framebuffer extent, exact nearest-cell mapping, and a fixed outside-grid background.
+- Egui 0.35 input ownership, palette/tools, clipped brushes, pan/zoom, pause/exact step, and synchronized one-cell inspection.
+- An in-tree second TaskGraph graphics node for egui with bounded expanded vertices, a guttered RGBA8 storage atlas, physical scissors, and premultiplied blending over authoritative cells.
+- Bounded V1 full-cell saves with CRC32 and strict corruption rejection, atomic replacement, synchronized GPU snapshot/restore, and deterministic collision-safe PNG screenshots.
 - Context-owned execution gating that makes safe simulation, presentation, counter, diagnostic, and drop APIs mutually exclusive across TaskGraph executions.
 
 ## Not started
 
 - Heat, air, activity scheduling, performance tuning, and release packaging.
-
-## In progress
-
-- Phase 5 egui input, TaskGraph overlay rendering, interaction tools/camera/control state, explicit screenshots, and bounded versioned persistence. Architecture, binary format, synchronization, and acceptance tests were frozen before implementation.
 
 ## Latest verification
 
@@ -47,8 +47,9 @@ Last updated: 2026-07-11
 - `SAND_GPU_TESTS=1 cargo test -p sand-engine --lib`: passed on AMD RADV with Vulkan validation and synchronization validation.
 - The expanded validation-enabled GPU suite continues to pass all Phase 3 full-cell differential scenarios and staged readback.
 - Validation-enabled Phase 4 GPU differential, complete-payload, all-counter-slot/reset, and offscreen exact-pixel tests passed on AMD RADV.
-- `RUST_LOG=info target/debug/sand-app` ran the live simulation/direct-presentation path; compositor resize to 700×600 and graceful close exited 0 without validation output.
-- `RUST_LOG=info target/debug/sand-app`: presented continuously on Wayland/niri with validation enabled; compositor resize and close were exercised without validation errors.
+- Validation-enabled Phase 5 offscreen pixels proved camera background/orientation, overlay ordering, atlas sampling, premultiplied blending, and physical scissor clipping.
+- Phase 5 pure tests passed for 1.0/1.5/2.0 DPI scissors, camera round trips, input ownership, clipped brush edits, pause/step, transactional texture deltas, save corruption, atomic replacement, and deterministic screenshot pixels.
+- `RUST_LOG=info cargo run -p sand-app` rendered the live egui sandbox on Wayland/niri with validation enabled; compositor resize from 936×1134 to 700×1134 and graceful close exited 0 without validation output.
 
 ## Known risks
 

@@ -13,3 +13,4 @@ tracing-subscriber.workspace = true
 winit = { version = "=0.30.13", features = ["rwh_06", "x11", "wayland", "wayland-dlopen", "wayland-csd-adwaita"] }
 egui = "=0.35.0"
 egui-winit = { version = "=0.35.0", default-features = false, features = ["clipboard", "x11", "wayland"] }
+thiserror.workspace = true
