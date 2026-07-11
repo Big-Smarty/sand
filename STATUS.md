@@ -37,7 +37,11 @@ Last updated: 2026-07-11
 
 ## Not started
 
-- Heat, air, activity scheduling, performance tuning, and release packaging.
+- Air, activity scheduling, performance tuning, and release packaging.
+
+## In progress
+
+- Phase 6 thermal transport, phase changes, combustion, and lifecycle diagnostics. Cell ownership, constants, race-free pair colors, synchronous proposal/commit reactions, and acceptance fixtures were frozen before implementation.
 
 ## Latest verification
 

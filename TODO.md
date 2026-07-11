@@ -45,6 +45,16 @@ Last reviewed: 2026-07-11
 - [x] Add versioned save/load with strict corrupt/unsupported-data rejection.
 - [x] Pass high-DPI, input-routing, UI, screenshot, round-trip, and corrupt-save tests.
 
+## Phase 6 — Thermal phases and combustion
+
+- [x] Begin Phase 6 only after the Phase 5 exit gate is recorded and `ROADMAP.md` is checked.
+- [x] Freeze Cell ownership, thermal constants, synchronous reaction semantics, graph topology, and acceptance fixtures before allocation.
+- [ ] Add Phase 6 metadata/defaults for Ice, Steam, Fire, Wood, and Lava with density-aware gas motion.
+- [ ] Implement four race-free heat colors plus proposal/commit phase and combustion tasks.
+- [ ] Add compact thermal diagnostics, edit-only reset, and exact persistence/inspector behavior.
+- [ ] Add independent CPU thermal oracle and per-tick validation-enabled GPU differentials.
+- [ ] Pass transition, conduction, combustion, bounded-error, replay, persistence, UI, and live-window gates.
+
 ## Maintenance
 
 - [ ] Keep dependency pins and generated shader hashes reproducible after every relevant change.
