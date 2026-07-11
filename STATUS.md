@@ -34,6 +34,7 @@ Last updated: 2026-07-11
 - An in-tree second TaskGraph graphics node for egui with bounded expanded vertices, a guttered RGBA8 storage atlas, physical scissors, and premultiplied blending over authoritative cells.
 - Bounded V1 full-cell saves with CRC32 and strict corruption rejection, atomic replacement, synchronized GPU snapshot/restore, and deterministic collision-safe PNG screenshots.
 - Context-owned execution gating that makes safe simulation, presentation, counter, diagnostic, and drop APIs mutually exclusive across TaskGraph executions.
+- Conservative Water/Oil density displacement routes an open interface through a four-position circulation, limits packed inversions to one diagonal exchange per block, and blocks impossible sealed-shaft passage instead of vertically teleporting Oil into Water's source.
 
 ## Not started
 
@@ -42,6 +43,7 @@ Last updated: 2026-07-11
 ## In progress
 
 - Phase 6 thermal transport, phase changes, combustion, and lifecycle diagnostics. Cell ownership, constants, race-free pair colors, synchronous proposal/commit reactions, and acceptance fixtures were frozen before implementation.
+- The Phase 6 implementation and its amended liquid-circulation regression suite are passing locally; phase-closeout evidence and state-document reconciliation remain in progress.
 
 ## Latest verification
 

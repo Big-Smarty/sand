@@ -38,5 +38,25 @@
     "source_path": "../../assets/shaders/generated/sand_shaders.spv",
     "entry_point": "probe_increment",
     "wgsl_entry_point": "probe_increment"
+  },
+  {
+    "source_path": "../../assets/shaders/generated/sand_shaders.spv",
+    "entry_point": "thermal_commit",
+    "wgsl_entry_point": "thermal_commit"
+  },
+  {
+    "source_path": "../../assets/shaders/generated/sand_shaders.spv",
+    "entry_point": "thermal_diagnostics",
+    "wgsl_entry_point": "thermal_diagnostics"
+  },
+  {
+    "source_path": "../../assets/shaders/generated/sand_shaders.spv",
+    "entry_point": "thermal_evaluate",
+    "wgsl_entry_point": "thermal_evaluate"
+  },
+  {
+    "source_path": "../../assets/shaders/generated/sand_shaders.spv",
+    "entry_point": "thermal_pair",
+    "wgsl_entry_point": "thermal_pair"
   }
 ]

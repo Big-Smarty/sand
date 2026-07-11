@@ -222,6 +222,38 @@ mod tests {
     }
 
     #[test]
+    fn phase_six_material_pixels_match_the_frozen_palette() {
+        let snapshot = Snapshot::new(
+            5,
+            1,
+            0,
+            0,
+            [
+                MaterialId::Steam,
+                MaterialId::Fire,
+                MaterialId::Wood,
+                MaterialId::Ice,
+                MaterialId::Lava,
+            ]
+            .map(Cell::with_material)
+            .to_vec(),
+        )
+        .unwrap();
+        let (width, height, rgba) = decoded_rgba(&encode_png(&snapshot).unwrap());
+        assert_eq!([width, height], [5, 1]);
+        assert_eq!(
+            rgba,
+            [
+                0xd7, 0xe1, 0xe9, 0xbe, // Steam.
+                0xff, 0x5a, 0x14, 0xff, // Fire.
+                0x91, 0x5c, 0x2d, 0xff, // Wood.
+                0xa0, 0xcd, 0xf5, 0xff, // Ice.
+                0xeb, 0x41, 0x0c, 0xff, // Lava.
+            ]
+        );
+    }
+
+    #[test]
     fn writer_never_replaces_an_existing_screenshot() {
         let root = unique_test_directory("collision");
         let first_path = root.join("sand.png");

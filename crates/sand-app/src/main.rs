@@ -15,7 +15,10 @@ use sand_engine::gpu::{
 use sand_engine::persistence::{load_file, save_file_atomic};
 use sand_engine::screenshot::write_png_collision_safe;
 use sand_engine::{EditBatch, SimulationConfig};
-use sand_shared::{Cell, EditCell, MaterialId, material_metadata_or_inert};
+use sand_shared::{
+    Cell, EditCell, MaterialId, THERMAL_BURNING, THERMAL_INITIALIZED, THERMAL_LIFETIME_MASK,
+    material_metadata_or_inert,
+};
 use winit::{
     application::ApplicationHandler,
     dpi::LogicalSize,
@@ -234,6 +237,8 @@ impl App {
             KeyCode::Digit6 => self.interaction.selected_material = MaterialId::Water,
             KeyCode::Digit7 => self.interaction.selected_material = MaterialId::Oil,
             KeyCode::Digit8 => self.interaction.selected_material = MaterialId::Smoke,
+            KeyCode::Digit9 => self.interaction.selected_material = MaterialId::Steam,
+            KeyCode::Digit0 => self.interaction.selected_material = MaterialId::Fire,
             _ => {}
         }
     }
@@ -291,6 +296,11 @@ impl App {
                         MaterialId::Water,
                         MaterialId::Oil,
                         MaterialId::Smoke,
+                        MaterialId::Steam,
+                        MaterialId::Fire,
+                        MaterialId::Wood,
+                        MaterialId::Ice,
+                        MaterialId::Lava,
                     ] {
                         let rgba = material_metadata_or_inert(material as u32)
                             .color_rgba8
@@ -311,6 +321,12 @@ impl App {
                         ui.label(format!("cell {},{}", cell[0], cell[1]));
                         ui.label(format!("material {}", value.material_id));
                         ui.label(format!("flags {:#010x}", value.flags_lifetime));
+                        ui.label(format!(
+                            "lifetime {} · burning {} · thermal init {}",
+                            value.flags_lifetime & THERMAL_LIFETIME_MASK,
+                            value.flags_lifetime & THERMAL_BURNING != 0,
+                            value.flags_lifetime & THERMAL_INITIALIZED != 0,
+                        ));
                         ui.label(format!(
                             "temperature {} ({:#010x})",
                             value.temperature,
@@ -669,6 +685,29 @@ fn demo_scene(config: SimulationConfig) -> EditBatch {
     for y in 125..155 {
         for x in 150..215 {
             push(x, y, MaterialId::Oil);
+        }
+    }
+    for y in 115..145 {
+        for x in 225..255 {
+            push(x, y, MaterialId::Wood);
+        }
+    }
+    for y in 145..165 {
+        for x in 95..115 {
+            push(x, y, MaterialId::Lava);
+        }
+        for x in 115..130 {
+            push(x, y, MaterialId::Ice);
+        }
+    }
+    for y in 105..112 {
+        for x in 235..245 {
+            push(x, y, MaterialId::Fire);
+        }
+    }
+    for y in 75..95 {
+        for x in 180..200 {
+            push(x, y, MaterialId::Steam);
         }
     }
     for y in 135..165 {

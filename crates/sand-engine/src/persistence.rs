@@ -508,6 +508,9 @@ fn read_u64(bytes: &[u8], offset: usize) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use sand_shared::{
+        THERMAL_BURNING, THERMAL_GENERIC_FLAGS_MASK, THERMAL_INITIALIZED, THERMAL_LIFETIME_MASK,
+    };
     use std::time::{SystemTime, UNIX_EPOCH};
 
     fn fixture() -> Snapshot {
@@ -556,6 +559,96 @@ mod tests {
         assert_eq!(&bytes[60..64], &0x99aa_bbcc_u32.to_le_bytes());
         assert_eq!(&bytes[64..68], &(-12.5_f32).to_bits().to_le_bytes());
         assert_eq!(decode(&bytes).unwrap(), snapshot);
+    }
+
+    #[test]
+    fn version_one_round_trips_every_stable_id_and_phase_six_payload_bit_exactly() {
+        let materials = [
+            MaterialId::Empty,
+            MaterialId::Wall,
+            MaterialId::Sand,
+            MaterialId::Stone,
+            MaterialId::Metal,
+            MaterialId::Water,
+            MaterialId::Oil,
+            MaterialId::Smoke,
+            MaterialId::Steam,
+            MaterialId::Fire,
+            MaterialId::Wood,
+            MaterialId::Ice,
+            MaterialId::Lava,
+            MaterialId::Spark,
+        ];
+        let temperature_bits = [
+            0x0000_0000,
+            0x8000_0000,
+            0x0000_0001,
+            0x8000_0001,
+            (-200.0_f32).to_bits(),
+            2_000.0_f32.to_bits(),
+            1.0_f32.to_bits(),
+            (-1.0_f32).to_bits(),
+            100.0_f32.to_bits(),
+            780.0_f32.to_bits(),
+            700.0_f32.to_bits(),
+            (-40.0_f32).to_bits(),
+            1_180.0_f32.to_bits(),
+            f32::MAX.to_bits(),
+        ];
+        let cells = materials
+            .into_iter()
+            .enumerate()
+            .map(|(index, material)| {
+                let generic =
+                    ((index as u32).wrapping_mul(0x0211_0000)) & THERMAL_GENERIC_FLAGS_MASK;
+                let thermal = match material {
+                    MaterialId::Fire => THERMAL_INITIALIZED | 48,
+                    MaterialId::Wood => THERMAL_INITIALIZED | THERMAL_BURNING | 160,
+                    MaterialId::Smoke | MaterialId::Steam | MaterialId::Ice | MaterialId::Lava => {
+                        THERMAL_INITIALIZED
+                    }
+                    _ => 0,
+                };
+                Cell {
+                    material_id: material as u32,
+                    flags_lifetime: generic | thermal,
+                    temperature: f32::from_bits(temperature_bits[index]),
+                    aux: 0xa5a5_0000 ^ (index as u32).wrapping_mul(0x0101_0101),
+                }
+            })
+            .collect::<Vec<_>>();
+        let snapshot = Snapshot::new(14, 1, 0x1357_9bdf, 0x2468_ace0, cells).unwrap();
+
+        let decoded = decode(&encode(&snapshot).unwrap()).unwrap();
+        assert_eq!(
+            decoded
+                .cells()
+                .iter()
+                .map(|cell| cell.material_id)
+                .collect::<Vec<_>>(),
+            (0_u32..14).collect::<Vec<_>>()
+        );
+        assert_eq!(
+            decoded
+                .cells()
+                .iter()
+                .map(|cell| cell.temperature.to_bits())
+                .collect::<Vec<_>>(),
+            temperature_bits
+        );
+        for (actual, expected) in decoded.cells().iter().zip(snapshot.cells()) {
+            assert_eq!(actual.flags_lifetime, expected.flags_lifetime);
+            assert_eq!(actual.aux, expected.aux);
+        }
+
+        let fire = decoded.cells()[MaterialId::Fire as usize];
+        assert_eq!(fire.flags_lifetime & THERMAL_LIFETIME_MASK, 48);
+        assert_ne!(fire.flags_lifetime & THERMAL_INITIALIZED, 0);
+        assert_eq!(fire.flags_lifetime & THERMAL_BURNING, 0);
+        let wood = decoded.cells()[MaterialId::Wood as usize];
+        assert_eq!(wood.flags_lifetime & THERMAL_LIFETIME_MASK, 160);
+        assert_ne!(wood.flags_lifetime & THERMAL_INITIALIZED, 0);
+        assert_ne!(wood.flags_lifetime & THERMAL_BURNING, 0);
     }
 
     #[test]

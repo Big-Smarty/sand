@@ -49,6 +49,7 @@ Last reviewed: 2026-07-11
 
 - [x] Begin Phase 6 only after the Phase 5 exit gate is recorded and `ROADMAP.md` is checked.
 - [x] Freeze Cell ownership, thermal constants, synchronous reaction semantics, graph topology, and acceptance fixtures before allocation.
+- [x] Replace direct vertical Liquid/Liquid transposition with a frozen, conservative 2×2 circulation/fingering rule; explicitly test Water/Oil pools and sealed shafts.
 - [ ] Add Phase 6 metadata/defaults for Ice, Steam, Fire, Wood, and Lava with density-aware gas motion.
 - [ ] Implement four race-free heat colors plus proposal/commit phase and combustion tasks.
 - [ ] Add compact thermal diagnostics, edit-only reset, and exact persistence/inspector behavior.

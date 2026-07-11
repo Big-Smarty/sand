@@ -8,7 +8,7 @@ Status: in progress (design frozen 2026-07-11).
 
 The authoritative grid remains one row-major 16-byte `Cell` buffer. Temperature is a Celsius-like offset from a 20 °C room baseline: stored `0.0` is ordinary room temperature, preserving the benign interpretation of existing Phase 5 saves and edits. Every thermal input and output is made finite and clamped to `[-200, 2000]`; repair/clamp events are diagnostic rather than silent.
 
-Matter continues to swap the complete Cell. Thermal code owns `temperature`, the low 16 lifetime bits of `flags_lifetime`, bit 30 (`BURNING`), and bit 31 (`THERMAL_INITIALIZED`). Bits 16–29 and `aux` remain opaque payload and survive motion, reversible phases, ignition, and extinction. Canonical destruction to Empty clears the complete Cell. Legacy Phase 6 materials lacking the initialization bit receive the fresh defaults below on their first thermal tick; ordinary Phase 1–5 materials retain stored temperature zero.
+Matter continues to swap the complete Cell. Thermal code owns `temperature`, the low 16 lifetime bits of `flags_lifetime`, transient repair bit 29, bit 30 (`BURNING`), and bit 31 (`THERMAL_INITIALIZED`). Bits 16–28 and `aux` remain opaque payload and survive motion, reversible phases, ignition, and extinction. Canonical destruction to Empty clears the complete Cell. Legacy Phase 6 materials lacking the initialization bit receive the exact fresh defaults below and return unchanged on their first thermal tick; lifecycle decrement, reactions, and the room bath begin on the following tick. Ordinary Phase 1–5 materials retain stored temperature zero.
 
 | Material | Motion | Density | Dispersion / 256 | Heat capacity | Conductivity | Fresh temperature | Fresh life |
 |---|---:|---:|---:|---:|---:|---:|---:|
@@ -60,7 +60,7 @@ Cardinal Fire or Lava may ignite preheated Oil (`>= 60`) or Wood (`>= 100`); Woo
 
 Water or Ice cardinally adjacent to Lava flashes to Steam at no less than 100. Lava with at least three Water/Ice cardinal neighbors quenches to Stone; one or two contacts cool it through conduction but do not force solidification. Contact decisions read only the stable post-conduction snapshot, so a newly ignited cell cannot ignite a second cell until the next tick.
 
-Phase changes preserve finite temperature, generic flag bits, and `aux`; lifecycle-owned bits are initialized or cleared as specified. After reaction resolution, occupied non-source cells relax toward room baseline by the binary-exact factor `1023/1024`. Fire, burning Wood, and Lava are chemical/thermal sources and do not receive this fixed bath. Phase 7 replaces the fixed bath with ambient-air coupling.
+Phase changes preserve finite temperature, generic flag bits, and `aux`; lifecycle-owned bits are initialized or cleared as specified. After reaction resolution, occupied active non-source materials relax toward room baseline by the binary-exact factor `1023/1024`. Empty, inert Spark/corrupt cells, Fire, burning Wood, and Lava do not receive this fixed bath. Phase 7 replaces the fixed bath with ambient-air coupling.
 
 ## GPU graph and diagnostics
 

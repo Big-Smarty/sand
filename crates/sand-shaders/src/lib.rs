@@ -9,7 +9,12 @@ use sand_shared::SimPushConstants;
 use sand_shared::{
     Cell, EditCell, MATERIAL_ID_COUNT, MaterialId, OverlayPushConstants, OverlayVertex,
     PRESENTATION_BACKGROUND_RGBA8, PRESENTATION_OUTSIDE_GRID, PresentationPushConstants,
-    counter_random, material_metadata_or_inert, presentation_cell_index, update_matter_block,
+    THERMAL_EVENT_BURNOUT, THERMAL_EVENT_EXTINGUISHMENT, THERMAL_EVENT_IGNITION,
+    THERMAL_EVENT_PHASE_TRANSITION, THERMAL_EVENT_REPAIRED_OR_CLAMPED, THERMAL_NEIGHBOR_EAST,
+    THERMAL_NEIGHBOR_NORTH, THERMAL_NEIGHBOR_SOUTH, THERMAL_NEIGHBOR_WEST, counter_random,
+    default_cell_for_material_id, evaluate_thermal_cell, material_metadata_or_inert,
+    presentation_cell_index, thermal_cell_is_burning, thermal_cell_is_cold, thermal_cell_is_hot,
+    update_matter_block, update_thermal_pair,
 };
 
 #[cfg(target_arch = "spirv")]
@@ -61,11 +66,9 @@ pub fn apply_edits(
     if cell_index >= cells.len() || MaterialId::from_u32(edit.material_id).is_none() {
         return;
     }
-    cells[cell_index] = Cell {
-        material_id: edit.material_id,
-        aux: edit.parameter,
-        ..Cell::default()
-    };
+    let mut cell = default_cell_for_material_id(edit.material_id);
+    cell.aux = edit.parameter;
+    cells[cell_index] = cell;
 }
 
 /// Updates one disjoint 2×2 block of the selected Margolus partition.
@@ -109,6 +112,171 @@ pub fn matter_partition(
     cells[indices[1] as usize] = updated[1];
     cells[indices[2] as usize] = updated[2];
     cells[indices[3] as usize] = updated[3];
+}
+
+/// Exchanges heat across one disjoint horizontal or vertical edge color.
+///
+/// Partitions zero and one select even/odd horizontal edges; partitions two
+/// and three select even/odd vertical edges. Each invocation therefore owns
+/// both written cells without atomics.
+#[cfg(target_arch = "spirv")]
+#[spirv(compute(threads(8, 8)))]
+pub fn thermal_pair(
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 0)] cells: &mut [Cell],
+    #[spirv(push_constant)] constants: &SimPushConstants,
+    #[spirv(global_invocation_id)] id: UVec3,
+) {
+    let (first_x, first_y, second_x, second_y) = match constants.partition {
+        0 => (id.x * 2, id.y, id.x * 2 + 1, id.y),
+        1 => (id.x * 2 + 1, id.y, id.x * 2 + 2, id.y),
+        2 => (id.x, id.y * 2, id.x, id.y * 2 + 1),
+        3 => (id.x, id.y * 2 + 1, id.x, id.y * 2 + 2),
+        _ => return,
+    };
+    if first_x >= constants.width
+        || second_x >= constants.width
+        || first_y >= constants.height
+        || second_y >= constants.height
+    {
+        return;
+    }
+    let first_index = first_y * constants.width + first_x;
+    let second_index = second_y * constants.width + second_x;
+    if first_index as usize >= cells.len() || second_index as usize >= cells.len() {
+        return;
+    }
+    let result = update_thermal_pair(cells[first_index as usize], cells[second_index as usize]);
+    cells[first_index as usize] = result.first;
+    cells[second_index as usize] = result.second;
+}
+
+/// Produces one synchronous lifecycle/reaction proposal per authoritative cell.
+///
+/// All invocations read the stable post-conduction grid and write only their
+/// own proposal. Event counters use atomics because many cells may report the
+/// same event category.
+#[cfg(target_arch = "spirv")]
+#[spirv(compute(threads(64)))]
+pub fn thermal_evaluate(
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 0)] cells: &[Cell],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 1)] proposals: &mut [Cell],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 2)] diagnostics: &mut [u32],
+    #[spirv(push_constant)] constants: &SimPushConstants,
+    #[spirv(global_invocation_id)] id: UVec3,
+) {
+    let index = id.x;
+    let cell_count = constants.width * constants.height;
+    if index >= cell_count || index as usize >= cells.len() || index as usize >= proposals.len() {
+        return;
+    }
+    let x = index % constants.width;
+    let y = index / constants.width;
+    let mut neighbors = [Cell::default(); 4];
+    let mut neighbor_mask = 0_u32;
+    if y != 0 {
+        neighbors[0] = cells[(index - constants.width) as usize];
+        neighbor_mask |= THERMAL_NEIGHBOR_NORTH;
+    }
+    if x + 1 < constants.width {
+        neighbors[1] = cells[(index + 1) as usize];
+        neighbor_mask |= THERMAL_NEIGHBOR_EAST;
+    }
+    if y + 1 < constants.height {
+        neighbors[2] = cells[(index + constants.width) as usize];
+        neighbor_mask |= THERMAL_NEIGHBOR_SOUTH;
+    }
+    if x != 0 {
+        neighbors[3] = cells[(index - 1) as usize];
+        neighbor_mask |= THERMAL_NEIGHBOR_WEST;
+    }
+    let result = evaluate_thermal_cell(cells[index as usize], neighbors, neighbor_mask);
+    proposals[index as usize] = result.cell;
+
+    if result.events & THERMAL_EVENT_REPAIRED_OR_CLAMPED != 0 {
+        increment_diagnostic(diagnostics, 0);
+    }
+    if result.events & THERMAL_EVENT_PHASE_TRANSITION != 0 {
+        increment_diagnostic(diagnostics, 1);
+    }
+    if result.events & THERMAL_EVENT_IGNITION != 0 {
+        increment_diagnostic(diagnostics, 2);
+    }
+    if result.events & THERMAL_EVENT_EXTINGUISHMENT != 0 {
+        increment_diagnostic(diagnostics, 3);
+    }
+    if result.events & THERMAL_EVENT_BURNOUT != 0 {
+        increment_diagnostic(diagnostics, 4);
+    }
+}
+
+/// Commits the complete proposal snapshot to the authoritative cell grid.
+#[cfg(target_arch = "spirv")]
+#[spirv(compute(threads(64)))]
+pub fn thermal_commit(
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 0)] cells: &mut [Cell],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 1)] proposals: &[u32],
+    #[spirv(push_constant)] constants: &SimPushConstants,
+    #[spirv(global_invocation_id)] id: UVec3,
+) {
+    let index = id.x as usize;
+    let proposal_word = index * 4;
+    if index >= (constants.width * constants.height) as usize
+        || index >= cells.len()
+        || proposal_word + 3 >= proposals.len()
+    {
+        return;
+    }
+    cells[index].material_id = proposals[proposal_word];
+    cells[index].flags_lifetime = proposals[proposal_word + 1];
+    cells[index].temperature = f32::from_bits(proposals[proposal_word + 2]);
+    cells[index].aux = proposals[proposal_word + 3];
+}
+
+/// Counts committed burning, hot, and cold cells for host diagnostics.
+#[cfg(target_arch = "spirv")]
+#[spirv(compute(threads(64)))]
+pub fn thermal_diagnostics(
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 0)] cells: &[Cell],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 1)] diagnostics: &mut [u32],
+    #[spirv(push_constant)] constants: &SimPushConstants,
+    #[spirv(global_invocation_id)] id: UVec3,
+) {
+    let index = id.x as usize;
+    if index >= (constants.width * constants.height) as usize || index >= cells.len() {
+        return;
+    }
+    let cell = cells[index];
+    if thermal_cell_is_burning(cell) {
+        increment_diagnostic(diagnostics, 5);
+    }
+    if thermal_cell_is_hot(cell) {
+        increment_diagnostic(diagnostics, 6);
+    }
+    if thermal_cell_is_cold(cell) {
+        increment_diagnostic(diagnostics, 7);
+    }
+}
+
+#[cfg(target_arch = "spirv")]
+fn increment_diagnostic(diagnostics: &mut [u32], slot: usize) {
+    if slot >= diagnostics.len() {
+        return;
+    }
+    // SAFETY: `slot` is bounds-checked in the declared storage buffer,
+    // QueueFamily scope covers all invocations on the simulation's sole queue,
+    // and acquire-release uniform-memory semantics make the commutative final
+    // count visible after graph completion.
+    unsafe {
+        atomic_i_add::<
+            u32,
+            { Scope::QueueFamily as u32 },
+            {
+                Semantics::ACQUIRE_RELEASE
+                    .union(Semantics::UNIFORM_MEMORY)
+                    .bits()
+            },
+        >(&mut diagnostics[slot], 1)
+    };
 }
 
 /// Generates a screen-covering triangle from the vertex index.

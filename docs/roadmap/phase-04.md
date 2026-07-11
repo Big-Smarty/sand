@@ -2,7 +2,7 @@
 
 Add material metadata and generic solid/powder/liquid/gas behavior for Stone, Metal, Water, Oil, and Smoke. Add direct cell rendering and debug counters.
 
-Status: complete (design frozen and exit gate passed 2026-07-11).
+Status: complete (design frozen and exit gate passed 2026-07-11; liquid-density displacement amended after live validation feedback 2026-07-11).
 
 ## Shared metadata ABI
 
@@ -21,12 +21,14 @@ Status: complete (design frozen and exit gate passed 2026-07-11).
 
 ## Generic matter rule
 
-The four existing disjoint 2×2 partitions remain the synchronization unit. Within a block, a moved-position mask permits each complete `Cell` to participate in at most one swap. Randomized column/diagonal priority is counter-derived and schedule-independent.
+The four existing disjoint 2×2 partitions remain the synchronization unit. Within a block, a moved-position mask permits each complete `Cell` to have at most one destination. Randomized column/diagonal priority is counter-derived and schedule-independent.
 
-1. Powder and liquid fall vertically into Empty or Gas. Powder displaces liquid; liquid displaces only a lower-density liquid. Gas rises into Empty or condensed mobile matter.
-2. A vertically blocked powder/liquid may take a legal downward diagonal; a blocked gas may take a legal upward diagonal. Contention uses deterministic random priority.
+1. Powder and liquid fall vertically into Empty or Gas. Powder may displace a lower-density liquid; a Liquid never directly transposes vertically with another Liquid. Gas rises into Empty or denser condensed/mobile matter.
+2. A vertically blocked powder/liquid may take a legal free downward diagonal; a blocked gas may take a legal upward diagonal. Contention uses deterministic random priority.
 3. Unmoved liquid may spread laterally into Empty/Gas and gas into Empty according to its dispersion threshold. Solids and unknown/future materials never move and are never legal destinations.
-4. Every action swaps whole `Cell` values, preserving material counts and all flags, lifetime, temperature, and auxiliary payload bits.
+4. A dense Liquid over two same-material lighter Liquid cells with an adjacent Empty/Gas surface uses a four-position circulation. `[Dense, Surface; Light0, Light1]` becomes `[Surface, Light1; Dense, Light0]`, mirrored for the other column. The dense cell continues down, directly displaced Light moves sideways, the reservoir Light rises at the adjacent surface, and no Light cell teleports into the Dense cell's exact source.
+5. A fully Liquid 2×2 density inversion may perform at most one counter-random-priority top-to-opposite-bottom dense/light diagonal swap. Partially blocked interfaces and sealed one-cell shafts do not exchange liquids. Stable Oil-over-Water never moves.
+6. Every action explicitly permutes whole `Cell` values, preserving material counts and all flags, lifetime, temperature, and auxiliary payload bits. The liquid density-weighted top-row moment never increases, so a local action cannot worsen gravitational ordering.
 
 `sand-reference` implements the rule independently with a literal class/density table and local counter rounds. Known-answer counter vectors and hard-coded behavior assertions prevent shared production logic from self-confirming.
 
@@ -42,6 +44,8 @@ All scenarios compare every GPU `Cell` against the independent scalar oracle aft
 
 - Settling: bounded sand around Stone/Metal obstacles reaches a state with no legal downward or diagonal move.
 - Layering: an inverted closed Water/Oil slab converges to Oil above Water with no density inversion.
+- Liquid circulation: exact mirrored full-payload block vectors route displaced Oil laterally/up at an adjacent free surface; packed blocks exchange at most one diagonal; direct vertical Water/Oil transposition and sealed-shaft passage are forbidden for every random word.
+- Liquid fingers: a perturbed 12×14 Water-over-Oil pool develops a non-flat interface, monotonically improves its density-weighted vertical ordering after every partition, deterministically replays, and reaches no per-column inversion.
 - Basin: a narrow Water column spreads into the lowest rows of a Stone basin.
 - Gas rise: Smoke below a Water layer crosses the liquid and collects beneath an immutable ceiling.
 - Counters: exact 14-material and invalid counts reset between radically different consecutive worlds.
@@ -60,3 +64,4 @@ Exit gate: settling, layering, basin, and gas-rise scenarios pass.
 - The validation-enabled production fragment pipeline rendered a hard-coded eight-material stripe and vertically asymmetric 2×2 orientation fixture to `R8G8B8A8_UNORM`; exact pixel readback passed, and a subsequent GPU edit changed the expected pixel on the next frame.
 - `just shaders` rebuilt six rust-gpu entry points and `spirv-val --target-env vulkan1.2` passed with locked SHA-256 `5d393f2751fdb3423f6548c165d5308ec85a24cf66968b0dcd77ce1e8ba5ccb4`. `just check` passed.
 - `RUST_LOG=info target/debug/sand-app` created the live 320×180 simulation/presentation path with validation enabled. The focused niri window was resized from 936×1134 to 700×600 through compositor actions and then closed through `CloseRequested`; the process exited 0 with no validation or synchronization output.
+- After live feedback exposed same-column Water/Oil backfill, the amended pure rule passed exact mirrored circulation, packed-diagonal, stable-layer, partial/shaft blocking, distinct-payload, all-ID exhaustive permutation, and density-moment tests in both production and the independently written reference. A validation-enabled 256-tick GPU/reference pool differential formed nonuniform fingers and finished layered without a vertical Liquid/Liquid transposition.

@@ -8,6 +8,7 @@ Research is dated, source-linked, and separated from normative architecture deci
 | Rust-GPU | [rust-gpu.md](docs/research/rust-gpu.md) | pinned alpha behavior reviewed 2026-07-11 |
 | GPU CA | [gpu-ca.md](docs/research/gpu-ca.md) | algorithm selected |
 | Thermal materials | [thermal-materials.md](docs/research/thermal-materials.md) | Phase 6 behavior and pair transport reviewed 2026-07-11 |
+| Liquid density displacement | [liquid-displacement.md](docs/research/liquid-displacement.md) | four-position circulation implemented and validation-verified 2026-07-11 |
 | Powder Toy behavior/licensing | [powder-toy.md](docs/research/powder-toy.md) | behavioral reference only |
 | UI and toolchain | [ui-toolchain.md](docs/research/ui-toolchain.md) | egui input, atlas, and TaskGraph overlay verified 2026-07-11 |
 | Codex model routing | [models.md](docs/research/models.md) | reviewed 2026-07-09 |
