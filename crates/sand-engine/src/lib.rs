@@ -25,15 +25,95 @@ pub struct EditBatch {
     pub edits: Vec<sand_shared::EditCell>,
 }
 
-/// State exposed to the application without exposing GPU allocations.
-#[derive(Clone, Copy, Debug, Default)]
+/// Fine-grid execution schedule selected for one complete simulation tick.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum SimulationSchedule {
+    /// Execute every matter and heat workgroup directly.
+    #[default]
+    Dense,
+    /// Probe, halo, compact, and indirectly execute changing fine tiles.
+    Activity,
+}
+
+/// Stable stage identifier used by GPU timestamp telemetry.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SimulationStage {
+    /// Upload and apply the coalesced edit batch.
+    ApplyEdits,
+    /// Probe exact current-tick fine-tile changes.
+    ActivityProbe,
+    /// Dilate the base activity mask by one Chebyshev tile.
+    ActivityHalo,
+    /// Reset the indirect command to `{0, 1, 1}`.
+    IndirectReset,
+    /// Compact the scheduled mask into the indirect tile list.
+    ActivityCompact,
+    /// Matter partition zero.
+    MatterP0,
+    /// Matter partition one.
+    MatterP1,
+    /// Matter partition two.
+    MatterP2,
+    /// Matter partition three.
+    MatterP3,
+    /// Horizontal even thermal-pair color.
+    HeatH0,
+    /// Horizontal odd thermal-pair color.
+    HeatH1,
+    /// Vertical even thermal-pair color.
+    HeatV0,
+    /// Vertical odd thermal-pair color.
+    HeatV1,
+    /// Fine-cell and canonical ambient-heat coupling.
+    CellAmbientCoupling,
+    /// Stable-snapshot thermal and reaction proposal evaluation.
+    ThermalEvaluate,
+    /// Air source, fan, and obstruction evaluation.
+    AirSources,
+    /// Commit thermal and reaction proposals.
+    ThermalCommit,
+    /// Pressure solve.
+    AirPressure,
+    /// Velocity solve.
+    AirVelocity,
+    /// Pressure, velocity, and ambient transport.
+    AirTransport,
+    /// Material statistics scan.
+    MaterialStatistics,
+    /// Thermal event and state diagnostic scan.
+    ThermalDiagnostics,
+}
+
+/// Timestamp interval for one completed simulation stage.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct GpuStageTiming {
+    /// Stage delimited by this interval.
+    pub stage: SimulationStage,
+    /// Raw timestamp delta after applying the queue-family valid-bit mask.
+    pub duration_ticks: u64,
+    /// Duration rounded once from raw ticks using the device timestamp period.
+    pub nanoseconds: u64,
+}
+
+/// Coherent optional telemetry for one completed full simulation tick.
+#[derive(Clone, Debug, PartialEq)]
 pub struct Telemetry {
-    /// Completed full-tick count.
-    pub ticks: u64,
-    /// Last measured GPU time in milliseconds.
-    pub gpu_ms: f32,
-    /// Number of active cells in the last statistics pass.
-    pub active_cells: u32,
+    /// Completed wrapping public tick count after this sample.
+    pub sample_tick: u32,
+    /// Schedule that produced this sample.
+    pub effective_schedule: SimulationSchedule,
+    /// Complete raw GPU timestamp delta, or `None` without timestamp support.
+    pub gpu_tick_ticks: Option<u64>,
+    /// Complete GPU duration in rounded nanoseconds, or `None` without support.
+    pub gpu_tick_ns: Option<u64>,
+    /// Number of nonempty authoritative fine Cells after this tick.
+    pub occupied_cell_count: u32,
+    /// Indirectly scheduled fine tiles, present only for activity ticks.
+    pub scheduled_tile_count: Option<u32>,
+    /// Total number of 16×16 fine tiles in the world.
+    pub total_tile_count: u32,
+    /// Per-stage timestamp intervals in graph execution order.
+    pub stages: Vec<GpuStageTiming>,
 }
 
 impl Default for SimulationConfig {
