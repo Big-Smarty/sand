@@ -18,3 +18,4 @@ vulkano-taskgraph = { git = "https://github.com/vulkano-rs/vulkano", rev = "de25
 
 [dev-dependencies]
 sand-reference = { path = "../sand-reference" }
+winit = { version = "=0.30.13", features = ["rwh_06", "x11", "wayland", "wayland-dlopen", "wayland-csd-adwaita"] }

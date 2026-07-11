@@ -1,6 +1,6 @@
 //! Test-only scalar reference rules. This crate is never used by the runtime.
 
-use sand_shared::{Cell, MaterialId};
+use sand_shared::{AirCell, Cell, MaterialId};
 
 const EMPTY: u32 = 0;
 const SOLID: u32 = 1;
@@ -16,6 +16,36 @@ const GENERIC_FLAGS: u32 = 0x1fff_0000;
 const MIN_TEMPERATURE: f32 = -200.0;
 const MAX_TEMPERATURE: f32 = 2_000.0;
 const ROOM_RELAXATION: f32 = 1023.0 / 1024.0;
+
+/// Independently duplicated Phase 7 fine-to-coarse air scale.
+pub const AIR_SCALE: u32 = 4;
+/// Independently duplicated minimum pressure.
+pub const AIR_PRESSURE_MIN: f32 = -32.0;
+/// Independently duplicated maximum pressure.
+pub const AIR_PRESSURE_MAX: f32 = 32.0;
+/// Independently duplicated minimum velocity component.
+pub const AIR_VELOCITY_MIN: f32 = -4.0;
+/// Independently duplicated maximum velocity component.
+pub const AIR_VELOCITY_MAX: f32 = 4.0;
+
+const PRESSURE_LOSS: f32 = 255.0 / 256.0;
+const VELOCITY_LOSS: f32 = 63.0 / 64.0;
+const DIVERGENCE_TO_PRESSURE: f32 = 1.0 / 4.0;
+const PRESSURE_TO_VELOCITY: f32 = 1.0 / 4.0;
+const AIR_DIFFUSION: f32 = 1.0 / 32.0;
+const AMBIENT_DIFFUSION: f32 = 1.0 / 64.0;
+const BACKTRACE_SCALE: f32 = 1.0 / 8.0;
+const ADVECTION_MIX: f32 = 1.0 / 4.0;
+const AMBIENT_CAPACITY: f32 = 16.0;
+const OBSTRUCTED: u32 = 1;
+const FAN_TAG: u32 = 0x464e_0000;
+const FAN_TAG_MASK: u32 = 0xffff_0000;
+
+const AIR_AXIS_ORDER_DOMAIN: u32 = 0x243f_6a88;
+const AIR_X_TOP_DOMAIN: u32 = 0x85a3_08d3;
+const AIR_X_BOTTOM_DOMAIN: u32 = 0x1319_8a2e;
+const AIR_Y_LEFT_DOMAIN: u32 = 0x0370_7344;
+const AIR_Y_RIGHT_DOMAIN: u32 = 0xa409_3822;
 
 /// Independent scalar implementation of the production counter stream.
 ///
@@ -37,25 +67,38 @@ pub const fn reference_counter_random(index: u32, tick: u32, partition: u32, see
 /// Independently applies the Phase 4 rule to a row-major 2×2 block.
 pub fn update_matter_block(mut cells: [Cell; 4], random: u32) -> [Cell; 4] {
     let mut moved = 0_u8;
+    reference_matter_after_advection(&mut cells, &mut moved, random);
+    cells
+}
+
+/// Applies the independent Phase 7 air-advection pre-pass and Phase 6 matter rule.
+pub fn update_matter_block_with_air(mut cells: [Cell; 4], random: u32, air: AirCell) -> [Cell; 4] {
+    let mut moved = 0_u8;
+    reference_air_advection(&mut cells, &mut moved, random, repaired_air(air));
+    reference_matter_after_advection(&mut cells, &mut moved, random);
+    cells
+}
+
+fn reference_matter_after_advection(cells: &mut [Cell; 4], moved: &mut u8, random: u32) {
     let first_column = (random & 1) as usize;
 
-    if !reference_surface_circulation(&mut cells, &mut moved, first_column) {
-        reference_surface_circulation(&mut cells, &mut moved, 1 - first_column);
+    if !reference_surface_circulation(cells, moved, first_column) {
+        reference_surface_circulation(cells, moved, 1 - first_column);
     }
 
-    reference_vertical(&mut cells, &mut moved, first_column);
-    reference_vertical(&mut cells, &mut moved, 1 - first_column);
+    reference_vertical(cells, moved, first_column);
+    reference_vertical(cells, moved, 1 - first_column);
 
     let first_diagonal = ((random >> 1) & 1) as usize;
-    reference_free_fall_diagonal(&mut cells, &mut moved, first_diagonal);
-    reference_free_fall_diagonal(&mut cells, &mut moved, 1 - first_diagonal);
-    reference_rise_diagonal(&mut cells, &mut moved, first_diagonal);
-    reference_rise_diagonal(&mut cells, &mut moved, 1 - first_diagonal);
+    reference_free_fall_diagonal(cells, moved, first_diagonal);
+    reference_free_fall_diagonal(cells, moved, 1 - first_diagonal);
+    reference_rise_diagonal(cells, moved, first_diagonal);
+    reference_rise_diagonal(cells, moved, 1 - first_diagonal);
 
-    if reference_packed_liquid_block(cells)
-        && !reference_density_exchange(&mut cells, &mut moved, first_diagonal)
+    if reference_packed_liquid_block(*cells)
+        && !reference_density_exchange(cells, moved, first_diagonal)
     {
-        reference_density_exchange(&mut cells, &mut moved, 1 - first_diagonal);
+        reference_density_exchange(cells, moved, 1 - first_diagonal);
     }
 
     let lateral_random = reference_hash(random ^ 0xA511_E9B3);
@@ -64,15 +107,131 @@ pub fn update_matter_block(mut cells: [Cell; 4], random: u32) -> [Cell; 4] {
     } else {
         [(0, 1), (2, 3)]
     };
-    reference_lateral(&mut cells, &mut moved, rows[0].0, rows[0].1, lateral_random);
+    reference_lateral(cells, moved, rows[0].0, rows[0].1, lateral_random);
     reference_lateral(
-        &mut cells,
-        &mut moved,
+        cells,
+        moved,
         rows[1].0,
         rows[1].1,
         lateral_random.rotate_left(11),
     );
-    cells
+}
+
+fn reference_air_advection(cells: &mut [Cell; 4], moved: &mut u8, random: u32, air: AirCell) {
+    let order = reference_hash(random ^ AIR_AXIS_ORDER_DOMAIN);
+    let horizontal_first = if air.velocity_x.abs() > air.velocity_y.abs() {
+        true
+    } else if air.velocity_y.abs() > air.velocity_x.abs() {
+        false
+    } else {
+        order & 1 == 0
+    };
+    if horizontal_first {
+        reference_air_horizontal(cells, moved, air.velocity_x, random, order);
+        reference_air_vertical(cells, moved, air.velocity_y, random, order);
+    } else {
+        reference_air_vertical(cells, moved, air.velocity_y, random, order);
+        reference_air_horizontal(cells, moved, air.velocity_x, random, order);
+    }
+}
+
+fn reference_air_horizontal(
+    cells: &mut [Cell; 4],
+    moved: &mut u8,
+    velocity: f32,
+    random: u32,
+    order: u32,
+) {
+    if velocity == 0.0 {
+        return;
+    }
+    let rows = if order & 2 == 0 { [0, 1] } else { [1, 0] };
+    let words = [
+        reference_hash(random ^ AIR_X_TOP_DOMAIN),
+        reference_hash(random ^ AIR_X_BOTTOM_DOMAIN),
+    ];
+    for row in rows {
+        let left = row * 2;
+        let right = left + 1;
+        let (source, destination) = if velocity > 0.0 {
+            (left, right)
+        } else {
+            (right, left)
+        };
+        reference_air_swap(cells, moved, source, destination, velocity, words[row]);
+    }
+}
+
+fn reference_air_vertical(
+    cells: &mut [Cell; 4],
+    moved: &mut u8,
+    velocity: f32,
+    random: u32,
+    order: u32,
+) {
+    if velocity == 0.0 {
+        return;
+    }
+    let columns = if order & 4 == 0 { [0, 1] } else { [1, 0] };
+    let words = [
+        reference_hash(random ^ AIR_Y_LEFT_DOMAIN),
+        reference_hash(random ^ AIR_Y_RIGHT_DOMAIN),
+    ];
+    for column in columns {
+        let top = column;
+        let bottom = column + 2;
+        let (source, destination) = if velocity > 0.0 {
+            (top, bottom)
+        } else {
+            (bottom, top)
+        };
+        reference_air_swap(cells, moved, source, destination, velocity, words[column]);
+    }
+}
+
+fn reference_air_swap(
+    cells: &mut [Cell; 4],
+    moved: &mut u8,
+    source: usize,
+    destination: usize,
+    velocity: f32,
+    random: u32,
+) {
+    if !reference_air_destination(cells[source], cells[destination]) {
+        return;
+    }
+    let threshold = reference_air_threshold(cells[source], velocity);
+    if random & 255 < threshold {
+        reference_swap(cells, moved, source, destination);
+    }
+}
+
+fn reference_air_threshold(cell: Cell, velocity: f32) -> u32 {
+    let coefficient = match cell.material_id {
+        2 => 0.4,
+        5 | 6 => 0.6,
+        7 | 9 => 0.9,
+        8 => 1.0,
+        12 => 0.3,
+        _ => 0.0,
+    };
+    (32.0 * velocity.abs() * coefficient).floor().min(256.0) as u32
+}
+
+fn reference_air_destination(source: Cell, destination: Cell) -> bool {
+    let (Some((source_kind, source_density, _)), Some((destination_kind, destination_density, _))) =
+        (properties(source), properties(destination))
+    else {
+        return false;
+    };
+    match source_kind {
+        POWDER | LIQUID => destination_kind == EMPTY || destination_kind == GAS,
+        GAS => {
+            destination_kind == EMPTY
+                || (destination_kind == GAS && source_density < destination_density)
+        }
+        _ => false,
+    }
 }
 
 const fn reference_hash(mut value: u32) -> u32 {
@@ -81,6 +240,51 @@ const fn reference_hash(mut value: u32) -> u32 {
     value ^= value >> 15;
     value = value.wrapping_mul(0x846c_a68b);
     value ^ (value >> 16)
+}
+
+/// Encodes the independently specified signed Q3.5 fan target in `Wall.aux`.
+pub fn reference_encode_fan_aux(target_x: f32, target_y: f32) -> u32 {
+    let x = reference_quantize_fan_component(target_x);
+    let y = reference_quantize_fan_component(target_y);
+    FAN_TAG | u32::from(x as u8) | (u32::from(y as u8) << 8)
+}
+
+/// Decodes a Phase 7 fan tag, leaving every other auxiliary value opaque.
+pub fn reference_decode_fan_aux(aux: u32) -> Option<[f32; 2]> {
+    if aux & FAN_TAG_MASK != FAN_TAG {
+        return None;
+    }
+    let x = (aux as u8) as i8;
+    let y = ((aux >> 8) as u8) as i8;
+    Some([f32::from(x) / 32.0, f32::from(y) / 32.0])
+}
+
+fn reference_quantize_fan_component(value: f32) -> i8 {
+    let bounded = if value.is_nan() { 0.0 } else { value };
+    (bounded.clamp(-4.0, 127.0 / 32.0) * 32.0)
+        .round()
+        .clamp(-128.0, 127.0) as i8
+}
+
+fn repaired_air(cell: AirCell) -> AirCell {
+    AirCell {
+        pressure: repaired_air_component(cell.pressure, AIR_PRESSURE_MIN, AIR_PRESSURE_MAX),
+        velocity_x: repaired_air_component(cell.velocity_x, AIR_VELOCITY_MIN, AIR_VELOCITY_MAX),
+        velocity_y: repaired_air_component(cell.velocity_y, AIR_VELOCITY_MIN, AIR_VELOCITY_MAX),
+        ambient_temperature: repaired_air_component(
+            cell.ambient_temperature,
+            MIN_TEMPERATURE,
+            MAX_TEMPERATURE,
+        ),
+    }
+}
+
+fn repaired_air_component(value: f32, minimum: f32, maximum: f32) -> f32 {
+    if value.is_finite() {
+        value.clamp(minimum, maximum)
+    } else {
+        0.0
+    }
 }
 
 fn properties(cell: Cell) -> Option<(u32, u32, u32)> {
@@ -233,13 +437,28 @@ fn count_materials(neighbors: &[Cell], first: MaterialId, second: MaterialId) ->
         .count()
 }
 
-fn evaluate_cell(mut cell: Cell, neighbors: &[Cell]) -> Cell {
+fn evaluate_cell(cell: Cell, neighbors: &[Cell]) -> Cell {
+    evaluate_cell_with_air(cell, neighbors, 0.0, true)
+}
+
+fn evaluate_phase_seven_cell(cell: Cell, neighbors: &[Cell], pressure: f32) -> Cell {
+    evaluate_cell_with_air(cell, neighbors, pressure, false)
+}
+
+fn evaluate_cell_with_air(
+    mut cell: Cell,
+    neighbors: &[Cell],
+    pressure: f32,
+    apply_room_bath: bool,
+) -> Cell {
     repair_cell_temperature(&mut cell);
     cell.flags_lifetime &= !REPAIRED_OR_CLAMPED;
     if let Some(initialized) = initialized_phase_six(cell) {
         return initialized;
     }
     cell = normalize_thermal_flags(cell);
+    let pressure = repaired_air_component(pressure, AIR_PRESSURE_MIN, AIR_PRESSURE_MAX);
+    let pressure_shift = 2.0 * pressure;
 
     let touches_quenchant = has_material(neighbors, MaterialId::Water, Some(MaterialId::Ice));
     let touches_igniter = has_material(neighbors, MaterialId::Fire, Some(MaterialId::Lava));
@@ -250,7 +469,9 @@ fn evaluate_cell(mut cell: Cell, neighbors: &[Cell]) -> Cell {
             with_thermal_state(cell, MaterialId::Steam, 0, false)
         }
         5 if cell.temperature <= -20.0 => with_thermal_state(cell, MaterialId::Ice, 0, false),
-        5 if cell.temperature >= 80.0 => with_thermal_state(cell, MaterialId::Steam, 0, false),
+        5 if cell.temperature >= 80.0 + pressure_shift => {
+            with_thermal_state(cell, MaterialId::Steam, 0, false)
+        }
         6 if cell.temperature >= 180.0 || (touches_igniter && cell.temperature >= 60.0) => {
             cell.temperature = cell.temperature.max(780.0);
             with_thermal_state(cell, MaterialId::Fire, 80, false)
@@ -261,7 +482,9 @@ fn evaluate_cell(mut cell: Cell, neighbors: &[Cell]) -> Cell {
         }
         7 if lifetime(cell) <= 1 => canonical_empty(),
         7 => with_thermal_state(cell, MaterialId::Smoke, lifetime(cell) - 1, false),
-        8 if cell.temperature <= 78.0 => with_thermal_state(cell, MaterialId::Water, 0, false),
+        8 if cell.temperature <= 78.0 + pressure_shift => {
+            with_thermal_state(cell, MaterialId::Water, 0, false)
+        }
         9 if touches_quenchant || cell.temperature < 620.0 || lifetime(cell) <= 1 => {
             cell.temperature = 200.0;
             with_thermal_state(cell, MaterialId::Smoke, 120, false)
@@ -303,7 +526,7 @@ fn evaluate_cell(mut cell: Cell, neighbors: &[Cell]) -> Cell {
         || (cell.material_id == MaterialId::Wood as u32 && cell.flags_lifetime & BURNING != 0);
     let active_occupied =
         cell.material_id > MaterialId::Empty as u32 && cell.material_id < MaterialId::Spark as u32;
-    if active_occupied && !source {
+    if apply_room_bath && active_occupied && !source {
         cell.temperature = finite_temperature(cell.temperature * ROOM_RELAXATION);
     }
     cell
@@ -483,21 +706,47 @@ fn reference_swap(cells: &mut [Cell; 4], moved: &mut u8, left: usize, right: usi
 }
 
 /// Dense scalar world used as the differential oracle for GPU tests.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug)]
 pub struct World {
     width: u32,
     height: u32,
     cells: Vec<Cell>,
+    air_width: u32,
+    air_height: u32,
+    air_a: Vec<AirCell>,
+    air_b: Vec<AirCell>,
+    obstruction: Vec<u32>,
+}
+
+impl PartialEq for World {
+    fn eq(&self, other: &Self) -> bool {
+        self.width == other.width
+            && self.height == other.height
+            && self.cells == other.cells
+            && self.air_width == other.air_width
+            && self.air_height == other.air_height
+            && air_slices_equal(&self.air_a, &other.air_a)
+            && air_slices_equal(&self.air_b, &other.air_b)
+            && self.obstruction == other.obstruction
+    }
 }
 
 impl World {
     /// Creates an empty world, returning `None` if its allocation size overflows.
     pub fn new(width: u32, height: u32) -> Option<Self> {
         let len = usize::try_from(width.checked_mul(height)?).ok()?;
+        let air_width = coarse_extent(width);
+        let air_height = coarse_extent(height);
+        let air_len = usize::try_from(air_width.checked_mul(air_height)?).ok()?;
         Some(Self {
             width,
             height,
             cells: vec![Cell::default(); len],
+            air_width,
+            air_height,
+            air_a: vec![AirCell::default(); air_len],
+            air_b: vec![AirCell::default(); air_len],
+            obstruction: vec![0; air_len],
         })
     }
 
@@ -530,6 +779,40 @@ impl World {
         &self.cells
     }
 
+    /// Returns the independently derived coarse-air width.
+    pub const fn air_width(&self) -> u32 {
+        self.air_width
+    }
+
+    /// Returns the independently derived coarse-air height.
+    pub const fn air_height(&self) -> u32 {
+        self.air_height
+    }
+
+    /// Returns canonical row-major atmospheric state at a public tick boundary.
+    pub fn air_cells(&self) -> &[AirCell] {
+        &self.air_a
+    }
+
+    /// Returns the last fully rebuilt row-major obstruction words.
+    pub fn obstruction_mask(&self) -> &[u32] {
+        &self.obstruction
+    }
+
+    /// Returns canonical air at coarse coordinate `(x, y)`.
+    pub fn get_air(&self, x: u32, y: u32) -> Option<AirCell> {
+        self.air_index(x, y).map(|index| self.air_a[index])
+    }
+
+    /// Installs finite bounded canonical air at coarse coordinate `(x, y)`.
+    pub fn set_air(&mut self, x: u32, y: u32, air: AirCell) -> bool {
+        let Some(index) = self.air_index(x, y) else {
+            return false;
+        };
+        self.air_a[index] = repaired_air(air);
+        true
+    }
+
     /// Executes one of the four disjoint 2×2 Margolus partitions in place.
     pub fn apply_partition(&mut self, partition: u32, tick: u32, seed: u32) {
         let offset_x = partition & 1;
@@ -551,6 +834,39 @@ impl World {
                 let block = indices.map(|index| self.cells[index]);
                 let random = reference_counter_random(indices[0] as u32, tick, partition, seed);
                 let updated = update_matter_block(block, random);
+                for (index, cell) in indices.into_iter().zip(updated) {
+                    self.cells[index] = cell;
+                }
+                x += 2;
+            }
+            y += 2;
+        }
+    }
+
+    /// Executes one matter partition with the previous canonical air velocity.
+    pub fn apply_partition_with_air(&mut self, partition: u32, tick: u32, seed: u32) {
+        let offset_x = partition & 1;
+        let offset_y = (partition >> 1) & 1;
+        if self.width < 2 || self.height < 2 {
+            return;
+        }
+
+        let mut y = offset_y;
+        while y + 1 < self.height {
+            let mut x = offset_x;
+            while x + 1 < self.width {
+                let indices = [
+                    self.index_unchecked(x, y),
+                    self.index_unchecked(x + 1, y),
+                    self.index_unchecked(x, y + 1),
+                    self.index_unchecked(x + 1, y + 1),
+                ];
+                let block = indices.map(|index| self.cells[index]);
+                let random = reference_counter_random(indices[0] as u32, tick, partition, seed);
+                let center_x = x + 1;
+                let center_y = y + 1;
+                let air_index = self.air_index_for_fine(center_x, center_y);
+                let updated = update_matter_block_with_air(block, random, self.air_a[air_index]);
                 for (index, cell) in indices.into_iter().zip(updated) {
                     self.cells[index] = cell;
                 }
@@ -631,6 +947,383 @@ impl World {
         self.apply_reactions();
     }
 
+    /// Exchanges heat between every clipped 4×4 fine block and canonical air.
+    pub fn apply_cell_air_coupling(&mut self) {
+        for air_y in 0..self.air_height {
+            for air_x in 0..self.air_width {
+                let air_index = self.air_index_unchecked(air_x, air_y);
+                let mut air = repaired_air(self.air_a[air_index]);
+                let original_ambient = air.ambient_temperature;
+                let start_x = air_x * AIR_SCALE;
+                let start_y = air_y * AIR_SCALE;
+                let end_x = start_x.saturating_add(AIR_SCALE).min(self.width);
+                let end_y = start_y.saturating_add(AIR_SCALE).min(self.height);
+                let mut transferred_energy = 0.0_f32;
+
+                for y in start_y..end_y {
+                    for x in start_x..end_x {
+                        let index = self.index_unchecked(x, y);
+                        let cell = &mut self.cells[index];
+                        repair_cell_temperature(cell);
+                        let legacy_phase_six = (7..=12).contains(&cell.material_id)
+                            && cell.flags_lifetime & THERMAL_INITIALIZED == 0;
+                        if legacy_phase_six {
+                            continue;
+                        }
+                        let Some(material) = thermal_properties(cell.material_id) else {
+                            continue;
+                        };
+                        let before = cell.temperature;
+                        let beta = material.conductivity / 256.0;
+                        cell.temperature =
+                            finite_temperature(before + beta * (original_ambient - before));
+                        transferred_energy += material.capacity * (cell.temperature - before);
+                    }
+                }
+
+                air.ambient_temperature = repaired_air_component(
+                    original_ambient - transferred_energy / AMBIENT_CAPACITY,
+                    MIN_TEMPERATURE,
+                    MAX_TEMPERATURE,
+                );
+                self.air_a[air_index] = air;
+            }
+        }
+    }
+
+    /// Produces the complete Phase 7 reaction snapshot without committing it.
+    pub fn evaluate_phase_seven_proposals(&self) -> Vec<Cell> {
+        let before = &self.cells;
+        let mut proposals = before.clone();
+        for y in 0..self.height {
+            for x in 0..self.width {
+                let index = self.index_unchecked(x, y);
+                let mut neighbors = Vec::with_capacity(4);
+                if x > 0 {
+                    neighbors.push(before[self.index_unchecked(x - 1, y)]);
+                }
+                if x + 1 < self.width {
+                    neighbors.push(before[self.index_unchecked(x + 1, y)]);
+                }
+                if y > 0 {
+                    neighbors.push(before[self.index_unchecked(x, y - 1)]);
+                }
+                if y + 1 < self.height {
+                    neighbors.push(before[self.index_unchecked(x, y + 1)]);
+                }
+                let pressure = self.air_a[self.air_index_for_fine(x, y)].pressure;
+                proposals[index] = evaluate_phase_seven_cell(before[index], &neighbors, pressure);
+            }
+        }
+        proposals
+    }
+
+    /// Rebuilds obstruction and writes the complete source-adjusted A→B field.
+    pub fn apply_air_sources(&mut self, proposals: &[Cell]) {
+        assert_eq!(proposals.len(), self.cells.len());
+        for air_y in 0..self.air_height {
+            for air_x in 0..self.air_width {
+                let air_index = self.air_index_unchecked(air_x, air_y);
+                let start_x = air_x * AIR_SCALE;
+                let start_y = air_y * AIR_SCALE;
+                let end_x = start_x.saturating_add(AIR_SCALE).min(self.width);
+                let end_y = start_y.saturating_add(AIR_SCALE).min(self.height);
+                let mut ordinary_wall = false;
+                let mut fan_sum_x = 0.0_f32;
+                let mut fan_sum_y = 0.0_f32;
+                let mut fan_count = 0_u32;
+                let mut fire_or_smoke = 0_u32;
+                let mut steam_or_lava = 0_u32;
+                let mut fresh_oil_fire = 0_u32;
+
+                for y in start_y..end_y {
+                    for x in start_x..end_x {
+                        let index = self.index_unchecked(x, y);
+                        let stable = self.cells[index];
+                        let proposal = proposals[index];
+                        if stable.material_id == MaterialId::Wall as u32 {
+                            if let Some(target) = reference_decode_fan_aux(stable.aux) {
+                                fan_sum_x += target[0];
+                                fan_sum_y += target[1];
+                                fan_count += 1;
+                            } else {
+                                ordinary_wall = true;
+                            }
+                        }
+                        if proposal.material_id == MaterialId::Fire as u32
+                            || proposal.material_id == MaterialId::Smoke as u32
+                        {
+                            fire_or_smoke += 1;
+                        }
+                        if proposal.material_id == MaterialId::Steam as u32
+                            || proposal.material_id == MaterialId::Lava as u32
+                        {
+                            steam_or_lava += 1;
+                        }
+                        if stable.material_id == MaterialId::Oil as u32
+                            && proposal.material_id == MaterialId::Fire as u32
+                            && proposal.flags_lifetime & LIFETIME_MASK == 80
+                        {
+                            fresh_oil_fire += 1;
+                        }
+                    }
+                }
+
+                self.obstruction[air_index] = if ordinary_wall { OBSTRUCTED } else { 0 };
+                let input = repaired_air(self.air_a[air_index]);
+                let output = if self.air_is_boundary(air_x, air_y) {
+                    AirCell::default()
+                } else if ordinary_wall {
+                    blocked_air(input)
+                } else {
+                    let mut output = input;
+                    if fan_count != 0 {
+                        let target_x = fan_sum_x / fan_count as f32;
+                        let target_y = fan_sum_y / fan_count as f32;
+                        output.velocity_x += (target_x - output.velocity_x) / 4.0;
+                        output.velocity_y += (target_y - output.velocity_y) / 4.0;
+                    }
+                    output.pressure += fire_or_smoke as f32 / 1024.0
+                        + steam_or_lava as f32 / 4096.0
+                        + fresh_oil_fire as f32 / 2.0;
+                    repaired_air(output)
+                };
+                self.air_b[air_index] = output;
+            }
+        }
+    }
+
+    /// Commits a previously evaluated complete proposal vector.
+    pub fn commit_phase_seven_proposals(&mut self, proposals: &[Cell]) {
+        assert_eq!(proposals.len(), self.cells.len());
+        self.cells.copy_from_slice(proposals);
+    }
+
+    /// Applies the independent split pressure pass from scratch B to canonical A.
+    pub fn apply_air_pressure(&mut self) {
+        let width = self.air_width;
+        let height = self.air_height;
+        for y in 0..height {
+            for x in 0..width {
+                let index = row_major_index(width, x, y);
+                let center = repaired_air(self.air_b[index]);
+                self.air_a[index] = if air_is_boundary(width, height, x, y) {
+                    AirCell::default()
+                } else if self.obstruction[index] & OBSTRUCTED != 0 {
+                    blocked_air(center)
+                } else {
+                    let west = divergence_neighbor(&self.air_b, &self.obstruction, width, x - 1, y);
+                    let east = divergence_neighbor(&self.air_b, &self.obstruction, width, x + 1, y);
+                    let north =
+                        divergence_neighbor(&self.air_b, &self.obstruction, width, x, y - 1);
+                    let south =
+                        divergence_neighbor(&self.air_b, &self.obstruction, width, x, y + 1);
+                    let divergence = ((east.velocity_x - west.velocity_x)
+                        + (south.velocity_y - north.velocity_y))
+                        / 2.0;
+                    repaired_air(AirCell {
+                        pressure: PRESSURE_LOSS * center.pressure
+                            - DIVERGENCE_TO_PRESSURE * divergence,
+                        velocity_x: center.velocity_x,
+                        velocity_y: center.velocity_y,
+                        ambient_temperature: center.ambient_temperature,
+                    })
+                };
+            }
+        }
+    }
+
+    /// Applies the independent pressure-gradient and buoyancy pass from A to B.
+    pub fn apply_air_velocity(&mut self) {
+        let width = self.air_width;
+        let height = self.air_height;
+        for y in 0..height {
+            for x in 0..width {
+                let index = row_major_index(width, x, y);
+                let center = repaired_air(self.air_a[index]);
+                self.air_b[index] = if air_is_boundary(width, height, x, y) {
+                    AirCell::default()
+                } else if self.obstruction[index] & OBSTRUCTED != 0 {
+                    blocked_air(center)
+                } else {
+                    let west_index = row_major_index(width, x - 1, y);
+                    let east_index = row_major_index(width, x + 1, y);
+                    let north_index = row_major_index(width, x, y - 1);
+                    let south_index = row_major_index(width, x, y + 1);
+                    let west_pressure = no_flux_pressure(
+                        &self.air_a,
+                        &self.obstruction,
+                        west_index,
+                        center.pressure,
+                    );
+                    let east_pressure = no_flux_pressure(
+                        &self.air_a,
+                        &self.obstruction,
+                        east_index,
+                        center.pressure,
+                    );
+                    let north_pressure = no_flux_pressure(
+                        &self.air_a,
+                        &self.obstruction,
+                        north_index,
+                        center.pressure,
+                    );
+                    let south_pressure = no_flux_pressure(
+                        &self.air_a,
+                        &self.obstruction,
+                        south_index,
+                        center.pressure,
+                    );
+                    let gradient_x = (east_pressure - west_pressure) / 2.0;
+                    let gradient_y = (south_pressure - north_pressure) / 2.0;
+                    let buoyancy = (center.ambient_temperature / 40_000.0).clamp(-0.01, 0.01);
+                    let horizontal_blocked = self.obstruction[west_index] & OBSTRUCTED != 0
+                        || self.obstruction[east_index] & OBSTRUCTED != 0;
+                    let vertical_blocked = self.obstruction[north_index] & OBSTRUCTED != 0
+                        || self.obstruction[south_index] & OBSTRUCTED != 0;
+                    let velocity_x = if horizontal_blocked {
+                        0.0
+                    } else {
+                        VELOCITY_LOSS * center.velocity_x - PRESSURE_TO_VELOCITY * gradient_x
+                    };
+                    let velocity_y = if vertical_blocked {
+                        0.0
+                    } else {
+                        VELOCITY_LOSS * center.velocity_y
+                            - PRESSURE_TO_VELOCITY * gradient_y
+                            - buoyancy
+                    };
+                    repaired_air(AirCell {
+                        pressure: center.pressure,
+                        velocity_x,
+                        velocity_y,
+                        ambient_temperature: center.ambient_temperature,
+                    })
+                };
+            }
+        }
+    }
+
+    /// Applies convex diffusion and bilinear transport from B back to A.
+    pub fn apply_air_transport(&mut self) {
+        let width = self.air_width;
+        let height = self.air_height;
+        for y in 0..height {
+            for x in 0..width {
+                let index = row_major_index(width, x, y);
+                let center = repaired_air(self.air_b[index]);
+                self.air_a[index] = if air_is_boundary(width, height, x, y) {
+                    AirCell::default()
+                } else if self.obstruction[index] & OBSTRUCTED != 0 {
+                    blocked_air(center)
+                } else {
+                    let west = no_flux_air(
+                        &self.air_b,
+                        &self.obstruction,
+                        row_major_index(width, x - 1, y),
+                        center,
+                    );
+                    let east = no_flux_air(
+                        &self.air_b,
+                        &self.obstruction,
+                        row_major_index(width, x + 1, y),
+                        center,
+                    );
+                    let north = no_flux_air(
+                        &self.air_b,
+                        &self.obstruction,
+                        row_major_index(width, x, y - 1),
+                        center,
+                    );
+                    let south = no_flux_air(
+                        &self.air_b,
+                        &self.obstruction,
+                        row_major_index(width, x, y + 1),
+                        center,
+                    );
+                    let pressure = diffuse(
+                        center.pressure,
+                        west.pressure,
+                        east.pressure,
+                        north.pressure,
+                        south.pressure,
+                        AIR_DIFFUSION,
+                    );
+                    let diffused_x = diffuse(
+                        center.velocity_x,
+                        west.velocity_x,
+                        east.velocity_x,
+                        north.velocity_x,
+                        south.velocity_x,
+                        AIR_DIFFUSION,
+                    );
+                    let diffused_y = diffuse(
+                        center.velocity_y,
+                        west.velocity_y,
+                        east.velocity_y,
+                        north.velocity_y,
+                        south.velocity_y,
+                        AIR_DIFFUSION,
+                    );
+                    let diffused_ambient = diffuse(
+                        center.ambient_temperature,
+                        west.ambient_temperature,
+                        east.ambient_temperature,
+                        north.ambient_temperature,
+                        south.ambient_temperature,
+                        AMBIENT_DIFFUSION,
+                    );
+                    let sample_x =
+                        x as f32 - (center.velocity_x * BACKTRACE_SCALE).clamp(-0.5, 0.5);
+                    let sample_y =
+                        y as f32 - (center.velocity_y * BACKTRACE_SCALE).clamp(-0.5, 0.5);
+                    let advected = bilinear_air_sample(
+                        &self.air_b,
+                        &self.obstruction,
+                        width,
+                        height,
+                        sample_x,
+                        sample_y,
+                        center,
+                    );
+                    repaired_air(AirCell {
+                        pressure,
+                        velocity_x: blend(diffused_x, advected.velocity_x),
+                        velocity_y: blend(diffused_y, advected.velocity_y),
+                        ambient_temperature: blend(diffused_ambient, advected.ambient_temperature),
+                    })
+                };
+            }
+        }
+    }
+
+    /// Advances only sources and the three air solver passes.
+    pub fn advance_air_only(&mut self) {
+        let proposals = self.cells.clone();
+        self.apply_air_sources(&proposals);
+        self.apply_air_pressure();
+        self.apply_air_velocity();
+        self.apply_air_transport();
+    }
+
+    /// Executes the frozen Phase 7 matter/heat/coupling/reaction/air order.
+    pub fn tick_phase_seven(&mut self, tick: u32, seed: u32) {
+        for partition in 0..4 {
+            self.apply_partition_with_air(partition, tick, seed);
+        }
+        self.apply_heat_color(0, 0);
+        self.apply_heat_color(0, 1);
+        self.apply_heat_color(1, 0);
+        self.apply_heat_color(1, 1);
+        self.apply_cell_air_coupling();
+        let proposals = self.evaluate_phase_seven_proposals();
+        self.apply_air_sources(&proposals);
+        self.commit_phase_seven_proposals(&proposals);
+        self.apply_air_pressure();
+        self.apply_air_velocity();
+        self.apply_air_transport();
+    }
+
     fn index(&self, x: u32, y: u32) -> Option<usize> {
         (x < self.width && y < self.height).then(|| self.index_unchecked(x, y))
     }
@@ -638,6 +1331,159 @@ impl World {
     fn index_unchecked(&self, x: u32, y: u32) -> usize {
         (y * self.width + x) as usize
     }
+
+    fn air_index(&self, x: u32, y: u32) -> Option<usize> {
+        (x < self.air_width && y < self.air_height).then(|| self.air_index_unchecked(x, y))
+    }
+
+    fn air_index_unchecked(&self, x: u32, y: u32) -> usize {
+        row_major_index(self.air_width, x, y)
+    }
+
+    fn air_index_for_fine(&self, x: u32, y: u32) -> usize {
+        self.air_index_unchecked(x / AIR_SCALE, y / AIR_SCALE)
+    }
+
+    fn air_is_boundary(&self, x: u32, y: u32) -> bool {
+        air_is_boundary(self.air_width, self.air_height, x, y)
+    }
+}
+
+const fn coarse_extent(fine: u32) -> u32 {
+    fine / AIR_SCALE + if fine.is_multiple_of(AIR_SCALE) { 0 } else { 1 }
+}
+
+fn air_slices_equal(left: &[AirCell], right: &[AirCell]) -> bool {
+    left.len() == right.len()
+        && left.iter().zip(right).all(|(left, right)| {
+            left.pressure.to_bits() == right.pressure.to_bits()
+                && left.velocity_x.to_bits() == right.velocity_x.to_bits()
+                && left.velocity_y.to_bits() == right.velocity_y.to_bits()
+                && left.ambient_temperature.to_bits() == right.ambient_temperature.to_bits()
+        })
+}
+
+fn row_major_index(width: u32, x: u32, y: u32) -> usize {
+    (y * width + x) as usize
+}
+
+fn air_is_boundary(width: u32, height: u32, x: u32, y: u32) -> bool {
+    x == 0 || y == 0 || x + 1 == width || y + 1 == height
+}
+
+fn blocked_air(input: AirCell) -> AirCell {
+    AirCell {
+        ambient_temperature: repaired_air(input).ambient_temperature,
+        ..AirCell::default()
+    }
+}
+
+fn divergence_neighbor(
+    air: &[AirCell],
+    obstruction: &[u32],
+    width: u32,
+    x: u32,
+    y: u32,
+) -> AirCell {
+    let index = row_major_index(width, x, y);
+    if obstruction[index] & OBSTRUCTED != 0 {
+        AirCell::default()
+    } else {
+        repaired_air(air[index])
+    }
+}
+
+fn no_flux_pressure(air: &[AirCell], obstruction: &[u32], index: usize, center: f32) -> f32 {
+    if obstruction[index] & OBSTRUCTED != 0 {
+        center
+    } else {
+        repaired_air(air[index]).pressure
+    }
+}
+
+fn no_flux_air(air: &[AirCell], obstruction: &[u32], index: usize, center: AirCell) -> AirCell {
+    if obstruction[index] & OBSTRUCTED != 0 {
+        center
+    } else {
+        repaired_air(air[index])
+    }
+}
+
+fn diffuse(center: f32, west: f32, east: f32, north: f32, south: f32, rate: f32) -> f32 {
+    center + rate * (north + east + south + west - 4.0 * center)
+}
+
+fn blend(diffused: f32, advected: f32) -> f32 {
+    (1.0 - ADVECTION_MIX) * diffused + ADVECTION_MIX * advected
+}
+
+fn bilinear_air_sample(
+    air: &[AirCell],
+    obstruction: &[u32],
+    width: u32,
+    height: u32,
+    x: f32,
+    y: f32,
+    center: AirCell,
+) -> AirCell {
+    let x0 = x.floor() as i64;
+    let y0 = y.floor() as i64;
+    let fraction_x = x - x0 as f32;
+    let fraction_y = y - y0 as f32;
+    let samples = [
+        air_sample_tap(air, obstruction, width, height, x0, y0, center),
+        air_sample_tap(air, obstruction, width, height, x0 + 1, y0, center),
+        air_sample_tap(air, obstruction, width, height, x0, y0 + 1, center),
+        air_sample_tap(air, obstruction, width, height, x0 + 1, y0 + 1, center),
+    ];
+    AirCell {
+        pressure: bilinear_component(
+            samples.map(|sample| sample.pressure),
+            fraction_x,
+            fraction_y,
+        ),
+        velocity_x: bilinear_component(
+            samples.map(|sample| sample.velocity_x),
+            fraction_x,
+            fraction_y,
+        ),
+        velocity_y: bilinear_component(
+            samples.map(|sample| sample.velocity_y),
+            fraction_x,
+            fraction_y,
+        ),
+        ambient_temperature: bilinear_component(
+            samples.map(|sample| sample.ambient_temperature),
+            fraction_x,
+            fraction_y,
+        ),
+    }
+}
+
+fn air_sample_tap(
+    air: &[AirCell],
+    obstruction: &[u32],
+    width: u32,
+    height: u32,
+    x: i64,
+    y: i64,
+    center: AirCell,
+) -> AirCell {
+    if x < 0 || y < 0 || x >= i64::from(width) || y >= i64::from(height) {
+        return AirCell::default();
+    }
+    let index = row_major_index(width, x as u32, y as u32);
+    if obstruction[index] & OBSTRUCTED != 0 {
+        center
+    } else {
+        repaired_air(air[index])
+    }
+}
+
+fn bilinear_component(samples: [f32; 4], fraction_x: f32, fraction_y: f32) -> f32 {
+    let top = samples[0] + fraction_x * (samples[1] - samples[0]);
+    let bottom = samples[2] + fraction_x * (samples[3] - samples[2]);
+    top + fraction_y * (bottom - top)
 }
 
 fn two_cells_mut(cells: &mut [Cell], first: usize, second: usize) -> (&mut Cell, &mut Cell) {
@@ -664,6 +1510,558 @@ mod tests {
                 expected
             );
         }
+    }
+
+    #[test]
+    fn phase_seven_literals_fan_encoding_and_jury_bounds_are_hard_coded() {
+        assert_eq!(AIR_SCALE, 4);
+        assert_eq!([AIR_PRESSURE_MIN, AIR_PRESSURE_MAX], [-32.0, 32.0]);
+        assert_eq!([AIR_VELOCITY_MIN, AIR_VELOCITY_MAX], [-4.0, 4.0]);
+        assert_eq!(PRESSURE_LOSS, 255.0 / 256.0);
+        assert_eq!(VELOCITY_LOSS, 63.0 / 64.0);
+        assert_eq!(AIR_DIFFUSION, 1.0 / 32.0);
+        assert_eq!(AMBIENT_DIFFUSION, 1.0 / 64.0);
+
+        let world = World::new(9, 10).unwrap();
+        assert_eq!([world.air_width(), world.air_height()], [3, 3]);
+        let encoded = reference_encode_fan_aux(2.5, -4.0);
+        assert_eq!(encoded, 0x464e_8050);
+        assert_eq!(reference_decode_fan_aux(encoded), Some([2.5, -4.0]));
+        assert_eq!(reference_encode_fan_aux(99.0, f32::NAN), 0x464e_007f);
+        assert_eq!(
+            reference_encode_fan_aux(f32::INFINITY, f32::NEG_INFINITY),
+            0x464e_807f
+        );
+        assert_eq!(reference_decode_fan_aux(0x1234_8050), None);
+
+        assert_eq!(
+            reference_air_threshold(Cell::with_material(MaterialId::Sand), 4.0),
+            51
+        );
+        assert_eq!(
+            reference_air_threshold(Cell::with_material(MaterialId::Water), 4.0),
+            76
+        );
+        assert_eq!(
+            reference_air_threshold(Cell::with_material(MaterialId::Smoke), 4.0),
+            115
+        );
+        assert_eq!(
+            reference_air_threshold(Cell::with_material(MaterialId::Steam), 4.0),
+            128
+        );
+        assert_eq!(
+            reference_air_threshold(Cell::with_material(MaterialId::Lava), 4.0),
+            38
+        );
+
+        let determinant = PRESSURE_LOSS * VELOCITY_LOSS;
+        for squared_sine in [0.0_f32, 1.0, 2.0] {
+            let trace = PRESSURE_LOSS + VELOCITY_LOSS
+                - DIVERGENCE_TO_PRESSURE * PRESSURE_TO_VELOCITY * squared_sine;
+            assert!(1.0 - determinant > 0.0);
+            assert!(1.0 - trace + determinant > 0.0);
+            assert!(1.0 + trace + determinant > 0.0);
+        }
+    }
+
+    #[test]
+    fn phase_seven_air_matter_domains_pair_order_and_liquid_guard_are_exact() {
+        let wall = tagged_cell(MaterialId::Wall, 90);
+        let sand = tagged_cell(MaterialId::Sand, 1);
+        let empty_right = tagged_cell(MaterialId::Empty, 2);
+        let empty_down = tagged_cell(MaterialId::Empty, 3);
+        let rightward = AirCell {
+            velocity_x: 4.0,
+            ..AirCell::default()
+        };
+        let tied = AirCell {
+            velocity_x: 4.0,
+            velocity_y: 4.0,
+            ..AirCell::default()
+        };
+
+        assert_eq!(
+            update_matter_block_with_air([sand, empty_right, wall, wall], 3, rightward),
+            [empty_right, sand, wall, wall],
+            "random 3 has x-top low byte 38, below Sand threshold 51"
+        );
+        assert_eq!(
+            update_matter_block_with_air([sand, empty_right, wall, wall], 0, rightward),
+            [sand, empty_right, wall, wall],
+            "random 0 has x-top low byte 163, above Sand threshold 51"
+        );
+        assert_eq!(
+            update_matter_block_with_air([sand, empty_right, empty_down, wall], 3, tied),
+            [empty_right, sand, empty_down, wall],
+            "axis/order bit zero chooses horizontal first"
+        );
+        assert_eq!(
+            update_matter_block_with_air([sand, empty_right, empty_down, wall], 1, tied),
+            [empty_down, empty_right, sand, wall],
+            "axis/order bit one chooses vertical first"
+        );
+
+        let water = tagged_cell(MaterialId::Water, 10);
+        let oil = tagged_cell(MaterialId::Oil, 11);
+        let downward = AirCell {
+            velocity_y: 4.0,
+            ..AirCell::default()
+        };
+        for random in [0, 1, 2, 3, 7, u32::MAX] {
+            assert_eq!(
+                update_matter_block_with_air([water, wall, oil, wall], random, downward),
+                [water, wall, oil, wall],
+                "wind must not directly exchange two liquids"
+            );
+        }
+
+        let fire = tagged_cell(MaterialId::Fire, 12);
+        let steam = tagged_cell(MaterialId::Steam, 13);
+        assert_eq!(
+            update_matter_block_with_air([fire, steam, wall, wall], 3, rightward),
+            [steam, fire, wall, wall],
+            "a lighter gas may advect into a denser gas"
+        );
+    }
+
+    #[test]
+    fn phase_seven_sources_distinguish_oil_ignition_from_fire_life_81() {
+        let mut world = World::new(12, 12).unwrap();
+        world.set_air(
+            1,
+            1,
+            AirCell {
+                pressure: 1.0,
+                velocity_x: 1.0,
+                velocity_y: -1.0,
+                ambient_temperature: 42.0,
+            },
+        );
+        world.set(4, 4, initialized(MaterialId::Oil, 180.0, 0, false));
+        world.set(5, 4, initialized(MaterialId::Fire, 780.0, 81, false));
+        world.set(
+            6,
+            4,
+            Cell {
+                aux: reference_encode_fan_aux(2.0, -2.0),
+                ..Cell::with_material(MaterialId::Wall)
+            },
+        );
+        let proposals = world.evaluate_phase_seven_proposals();
+        assert_eq!(
+            proposals[(4 * 12 + 4) as usize].material(),
+            Some(MaterialId::Fire)
+        );
+        assert_eq!(
+            proposals[(4 * 12 + 4) as usize].flags_lifetime & LIFETIME_MASK,
+            80
+        );
+        assert_eq!(
+            proposals[(4 * 12 + 5) as usize].flags_lifetime & LIFETIME_MASK,
+            80
+        );
+        world.apply_air_sources(&proposals);
+        let source = world.air_b[row_major_index(3, 1, 1)];
+        assert_eq!(source.pressure, 1.0 + 0.5 + 2.0 / 1024.0);
+        assert_eq!(source.velocity_x, 1.25);
+        assert_eq!(source.velocity_y, -1.25);
+        assert_eq!(source.ambient_temperature, 42.0);
+        assert_eq!(world.obstruction_mask()[4], 0);
+
+        world.commit_phase_seven_proposals(&proposals);
+        let next_proposals = world.evaluate_phase_seven_proposals();
+        world.apply_air_sources(&next_proposals);
+        assert_eq!(
+            world.air_b[4].pressure,
+            1.0 + 2.0 / 1024.0,
+            "the Oil impulse must not replay after the proposal is committed"
+        );
+
+        let mut life_81_only = World::new(12, 12).unwrap();
+        life_81_only.set(4, 4, initialized(MaterialId::Fire, 780.0, 81, false));
+        let proposals = life_81_only.evaluate_phase_seven_proposals();
+        life_81_only.apply_air_sources(&proposals);
+        assert_eq!(life_81_only.air_b[4].pressure, 1.0 / 1024.0);
+
+        world.set(7, 4, Cell::with_material(MaterialId::Wall));
+        let proposals = world.evaluate_phase_seven_proposals();
+        world.apply_air_sources(&proposals);
+        assert_eq!(world.obstruction_mask()[4], OBSTRUCTED);
+        assert_air_bits_eq(
+            world.air_b[4],
+            AirCell {
+                ambient_temperature: 42.0,
+                ..AirCell::default()
+            },
+        );
+    }
+
+    #[test]
+    fn split_solver_pressure_gradient_buoyancy_and_transport_vectors_are_exact() {
+        let mut pressure = World::new(20, 20).unwrap();
+        let width = pressure.air_width();
+        let center = row_major_index(width, 2, 2);
+        pressure.air_b[center] = AirCell {
+            pressure: 8.0,
+            ambient_temperature: 10.0,
+            ..AirCell::default()
+        };
+        pressure.air_b[row_major_index(width, 1, 2)].velocity_x = -2.0;
+        pressure.air_b[row_major_index(width, 3, 2)].velocity_x = 2.0;
+        pressure.air_b[row_major_index(width, 2, 1)].velocity_y = -1.0;
+        pressure.air_b[row_major_index(width, 2, 3)].velocity_y = 1.0;
+        pressure.apply_air_pressure();
+        assert_eq!(pressure.air_a[center].pressure, 7.21875);
+        assert_eq!(pressure.air_a[center].ambient_temperature, 10.0);
+
+        let mut velocity = World::new(20, 20).unwrap();
+        velocity.air_a[center] = AirCell {
+            pressure: 0.0,
+            velocity_x: 1.0,
+            velocity_y: 1.0,
+            ambient_temperature: 400.0,
+        };
+        velocity.air_a[row_major_index(width, 1, 2)].pressure = -4.0;
+        velocity.air_a[row_major_index(width, 3, 2)].pressure = 4.0;
+        velocity.air_a[row_major_index(width, 2, 1)].pressure = -2.0;
+        velocity.air_a[row_major_index(width, 2, 3)].pressure = 2.0;
+        velocity.apply_air_velocity();
+        assert_eq!(velocity.air_b[center].velocity_x, -0.015625);
+        assert_close(velocity.air_b[center].velocity_y, 0.474_375, 1.0e-7);
+
+        velocity.obstruction[row_major_index(width, 3, 2)] = OBSTRUCTED;
+        velocity.apply_air_velocity();
+        assert_eq!(velocity.air_b[center].velocity_x, 0.0);
+        assert_close(velocity.air_b[center].velocity_y, 0.474_375, 1.0e-7);
+
+        let mut diffusion = World::new(28, 28).unwrap();
+        let width = diffusion.air_width();
+        let center = row_major_index(width, 3, 3);
+        diffusion.air_b[center] = AirCell {
+            pressure: 8.0,
+            ambient_temperature: 64.0,
+            ..AirCell::default()
+        };
+        diffusion.apply_air_transport();
+        assert_eq!(diffusion.air_a[center].pressure, 7.0);
+        assert_eq!(diffusion.air_a[center].ambient_temperature, 61.0);
+
+        let mut bilinear = World::new(28, 28).unwrap();
+        let width = bilinear.air_width();
+        for y in 0..bilinear.air_height() {
+            for x in 0..width {
+                bilinear.air_b[row_major_index(width, x, y)] = AirCell {
+                    velocity_x: 4.0,
+                    ambient_temperature: 100.0 * x as f32,
+                    ..AirCell::default()
+                };
+            }
+        }
+        bilinear.apply_air_transport();
+        let center = bilinear.air_a[row_major_index(width, 3, 3)];
+        assert_eq!(center.velocity_x, 4.0);
+        assert_eq!(center.ambient_temperature, 287.5);
+        assert_air_bits_eq(bilinear.air_a[0], AirCell::default());
+        assert_air_bits_eq(
+            bilinear.air_a[row_major_index(width, width - 1, 3)],
+            AirCell::default(),
+        );
+    }
+
+    #[test]
+    fn cell_air_coupling_conserves_energy_skips_legacy_and_clips_partial_blocks() {
+        let mut world = World::new(12, 12).unwrap();
+        world.set_air(
+            1,
+            1,
+            AirCell {
+                ambient_temperature: 100.0,
+                ..AirCell::default()
+            },
+        );
+        world.set(4, 4, initialized(MaterialId::Metal, 0.0, 0, false));
+        world.set(5, 4, initialized(MaterialId::Water, 200.0, 0, false));
+        let legacy = Cell {
+            material_id: MaterialId::Steam as u32,
+            flags_lifetime: 0,
+            temperature: -123.0,
+            aux: 77,
+        };
+        world.set(6, 4, legacy);
+        let before_scale: f32 = 16.0 * 100.0 + 0.5 * 0.0 + 4.0 * 200.0;
+        let error_bound = 128.0 * f32::EPSILON * before_scale.max(1.0);
+        world.apply_cell_air_coupling();
+        let metal = world.get(4, 4).unwrap();
+        let water = world.get(5, 4).unwrap();
+        let ambient = world.get_air(1, 1).unwrap().ambient_temperature;
+        assert_eq!(metal.temperature, 0.195_312_5);
+        assert_eq!(water.temperature, 199.882_81);
+        assert_eq!(world.get(6, 4), Some(legacy));
+        assert!((0.0..=100.0).contains(&metal.temperature));
+        assert!((100.0..=200.0).contains(&water.temperature));
+        let after = 16.0 * ambient + 0.5 * metal.temperature + 4.0 * water.temperature;
+        assert!((after - before_scale).abs() <= error_bound);
+
+        let mut partial = World::new(5, 5).unwrap();
+        assert_eq!([partial.air_width(), partial.air_height()], [2, 2]);
+        partial.set_air(
+            1,
+            1,
+            AirCell {
+                ambient_temperature: 100.0,
+                ..AirCell::default()
+            },
+        );
+        partial.set(4, 4, initialized(MaterialId::Metal, 0.0, 0, false));
+        partial.apply_cell_air_coupling();
+        assert_eq!(partial.get(4, 4).unwrap().temperature, 0.195_312_5);
+        assert_eq!(partial.get_air(1, 1).unwrap().ambient_temperature, 99.993_9);
+    }
+
+    #[test]
+    fn pressure_shift_thresholds_and_phase_seven_no_bath_are_exact() {
+        let vectors = [(-32.0, 16.0, 14.0), (0.0, 80.0, 78.0), (32.0, 144.0, 142.0)];
+        for (pressure, boiling, condensation) in vectors {
+            let water = evaluate_phase_seven_cell(
+                initialized(MaterialId::Water, boiling, 0, false),
+                &[],
+                pressure,
+            );
+            assert_eq!(water.material(), Some(MaterialId::Steam));
+            let water_below = evaluate_phase_seven_cell(
+                initialized(MaterialId::Water, boiling - 0.001, 0, false),
+                &[],
+                pressure,
+            );
+            assert_eq!(water_below.material(), Some(MaterialId::Water));
+            let steam = evaluate_phase_seven_cell(
+                initialized(MaterialId::Steam, condensation, 0, false),
+                &[],
+                pressure,
+            );
+            assert_eq!(steam.material(), Some(MaterialId::Water));
+            let steam_above = evaluate_phase_seven_cell(
+                initialized(MaterialId::Steam, condensation + 0.001, 0, false),
+                &[],
+                pressure,
+            );
+            assert_eq!(steam_above.material(), Some(MaterialId::Steam));
+        }
+
+        let metal =
+            evaluate_phase_seven_cell(initialized(MaterialId::Metal, 100.0, 0, false), &[], 0.0);
+        assert_eq!(metal.temperature, 100.0);
+        assert_eq!(
+            evaluate_cell(initialized(MaterialId::Metal, 100.0, 0, false), &[]).temperature,
+            100.0 * ROOM_RELAXATION
+        );
+    }
+
+    #[test]
+    fn sealed_wall_has_no_cross_field_pressure_velocity_or_heat_leakage() {
+        let mut world = World::new(20, 20).unwrap();
+        for y in 0..20 {
+            world.set(8, y, Cell::with_material(MaterialId::Wall));
+        }
+        world.set_air(
+            1,
+            2,
+            AirCell {
+                pressure: 8.0,
+                velocity_x: 2.0,
+                ambient_temperature: 400.0,
+                ..AirCell::default()
+            },
+        );
+        for _ in 0..256 {
+            world.advance_air_only();
+            let right = world.get_air(3, 2).unwrap();
+            assert_air_bits_eq(right, AirCell::default());
+        }
+        for y in 0..world.air_height() {
+            assert_eq!(
+                world.obstruction_mask()[row_major_index(world.air_width(), 2, y)],
+                OBSTRUCTED
+            );
+        }
+    }
+
+    #[test]
+    fn air_biased_matter_preserves_water_oil_payloads_layers_and_shafts() {
+        let mut stable = World::new(12, 12).unwrap();
+        for x in 0..12 {
+            stable.set(x, 3, tagged_cell(MaterialId::Wall, 50 + x));
+            stable.set(x, 4, tagged_cell(MaterialId::Oil, 100 + x));
+            stable.set(x, 5, tagged_cell(MaterialId::Water, 200 + x));
+            stable.set(x, 6, tagged_cell(MaterialId::Wall, 250 + x));
+        }
+        stable.set_air(
+            1,
+            1,
+            AirCell {
+                velocity_x: 4.0,
+                velocity_y: -4.0,
+                ..AirCell::default()
+            },
+        );
+        let before = stable.cells().to_vec();
+        for partition in 0..4 {
+            stable.apply_partition_with_air(partition, 0, 0x51a5_cafe);
+        }
+        assert_eq!(stable.cells(), before.as_slice());
+
+        let wall = tagged_cell(MaterialId::Wall, 300);
+        let water = tagged_cell(MaterialId::Water, 301);
+        let oil = tagged_cell(MaterialId::Oil, 302);
+        let shaft = [water, wall, oil, wall];
+        for random in [0, 1, 2, 3, 7, 0x1234_5678, u32::MAX] {
+            for air in [
+                AirCell {
+                    velocity_x: 4.0,
+                    ..AirCell::default()
+                },
+                AirCell {
+                    velocity_y: -4.0,
+                    ..AirCell::default()
+                },
+            ] {
+                assert_eq!(update_matter_block_with_air(shaft, random, air), shaft);
+            }
+        }
+
+        let mixed = [
+            tagged_cell(MaterialId::Water, 401),
+            tagged_cell(MaterialId::Empty, 402),
+            tagged_cell(MaterialId::Oil, 403),
+            tagged_cell(MaterialId::Smoke, 404),
+        ];
+        let updated = update_matter_block_with_air(
+            mixed,
+            3,
+            AirCell {
+                velocity_x: 4.0,
+                velocity_y: 4.0,
+                ..AirCell::default()
+            },
+        );
+        for original in mixed {
+            assert_eq!(updated.iter().filter(|&&cell| cell == original).count(), 1);
+        }
+    }
+
+    #[test]
+    fn quiescent_and_worst_modes_remain_bounded_for_one_hundred_thousand_steps() {
+        let mut quiescent = World::new(20, 20).unwrap();
+        for _ in 0..100_000 {
+            quiescent.advance_air_only();
+        }
+        assert!(
+            quiescent
+                .air_cells()
+                .iter()
+                .all(|&air| air_bits_equal(air, AirCell::default()))
+        );
+
+        let build_mode = |diagonal: bool| {
+            let mut world = World::new(20, 20).unwrap();
+            for y in 1..4 {
+                for x in 1..4 {
+                    let sign = if if diagonal {
+                        (x + 2 * y) % 2 == 0
+                    } else {
+                        (x + y) % 2 == 0
+                    } {
+                        1.0
+                    } else {
+                        -1.0
+                    };
+                    world.set_air(
+                        x,
+                        y,
+                        AirCell {
+                            pressure: 16.0 * sign,
+                            velocity_x: 2.0 * sign,
+                            velocity_y: -2.0 * sign,
+                            ambient_temperature: 100.0 * sign,
+                        },
+                    );
+                }
+            }
+            world
+        };
+        for mut world in [build_mode(false), build_mode(true)] {
+            let initial_norm = air_norm(world.air_cells());
+            for _ in 0..100_000 {
+                world.advance_air_only();
+                for air in world.air_cells() {
+                    assert!(air.pressure.is_finite());
+                    assert!(air.velocity_x.is_finite());
+                    assert!(air.velocity_y.is_finite());
+                    assert!(air.ambient_temperature.is_finite());
+                    assert!((AIR_PRESSURE_MIN..=AIR_PRESSURE_MAX).contains(&air.pressure));
+                    assert!((AIR_VELOCITY_MIN..=AIR_VELOCITY_MAX).contains(&air.velocity_x));
+                    assert!((AIR_VELOCITY_MIN..=AIR_VELOCITY_MAX).contains(&air.velocity_y));
+                    assert!((MIN_TEMPERATURE..=MAX_TEMPERATURE).contains(&air.ambient_temperature));
+                }
+            }
+            assert!(air_norm(world.air_cells()) < initial_norm * 1.0e-4);
+        }
+    }
+
+    #[test]
+    fn complete_phase_seven_tick_replays_cells_air_and_scratch_exactly() {
+        let build = || {
+            let mut world = World::new(13, 13).unwrap();
+            for x in 0..13 {
+                world.set(x, 12, Cell::with_material(MaterialId::Wall));
+            }
+            world.set(
+                4,
+                4,
+                Cell {
+                    aux: reference_encode_fan_aux(2.0, -0.5),
+                    ..Cell::with_material(MaterialId::Wall)
+                },
+            );
+            world.set(5, 4, initialized(MaterialId::Steam, 150.0, 0, false));
+            world.set(6, 4, initialized(MaterialId::Smoke, 250.0, 100, false));
+            world.set(5, 5, initialized(MaterialId::Oil, 180.0, 0, false));
+            world.set(6, 5, initialized(MaterialId::Fire, 780.0, 20, false));
+            world.set(8, 8, tagged_cell(MaterialId::Water, 500));
+            world.set(8, 9, tagged_cell(MaterialId::Oil, 501));
+            world.set_air(
+                1,
+                1,
+                AirCell {
+                    pressure: 2.0,
+                    velocity_x: 0.5,
+                    velocity_y: -0.25,
+                    ambient_temperature: 80.0,
+                },
+            );
+            world
+        };
+
+        let mut first = build();
+        let mut replay = build();
+        for tick in 0..64 {
+            first.tick_phase_seven(tick, 0x51a5_cafe);
+            replay.tick_phase_seven(tick, 0x51a5_cafe);
+        }
+        assert_eq!(first, replay);
+        assert!(first.air_cells().iter().all(|air| {
+            air.pressure.is_finite()
+                && air.velocity_x.is_finite()
+                && air.velocity_y.is_finite()
+                && air.ambient_temperature.is_finite()
+        }));
+        assert!(
+            first
+                .cells()
+                .iter()
+                .all(|cell| cell.temperature.is_finite())
+        );
     }
 
     #[test]
@@ -1670,6 +3068,32 @@ mod tests {
             }
         }
         true
+    }
+
+    fn air_bits_equal(left: AirCell, right: AirCell) -> bool {
+        left.pressure.to_bits() == right.pressure.to_bits()
+            && left.velocity_x.to_bits() == right.velocity_x.to_bits()
+            && left.velocity_y.to_bits() == right.velocity_y.to_bits()
+            && left.ambient_temperature.to_bits() == right.ambient_temperature.to_bits()
+    }
+
+    fn assert_air_bits_eq(actual: AirCell, expected: AirCell) {
+        assert!(
+            air_bits_equal(actual, expected),
+            "expected {expected:?}, got {actual:?}"
+        );
+    }
+
+    fn air_norm(air: &[AirCell]) -> f64 {
+        air.iter()
+            .map(|cell| {
+                f64::from(cell.pressure).powi(2)
+                    + f64::from(cell.velocity_x).powi(2)
+                    + f64::from(cell.velocity_y).powi(2)
+                    + (f64::from(cell.ambient_temperature) / 100.0).powi(2)
+            })
+            .sum::<f64>()
+            .sqrt()
     }
 
     fn count(cells: &[Cell], material: MaterialId) -> usize {

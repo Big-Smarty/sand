@@ -4,7 +4,7 @@ GPU-first 2D falling-sand sandbox inspired by Powder Toy. The authoritative cell
 
 ## Current status
 
-Pre-alpha with roadmap Phases 1–6 complete: the project has an authoritative GPU solid/powder/liquid/gas simulation, conservative Water/Oil circulation, colored heat transport, Ice/Steam/Lava phases, Wood/Oil/Smoke combustion, direct camera presentation, an in-tree TaskGraph egui overlay, interactive tools, exact diagnostics, bounded saves, and deterministic screenshots. Coarse pressure, velocity, and ambient heat begin in Phase 7. See [STATUS.md](STATUS.md), [TODO.md](TODO.md), [ROADMAP.md](ROADMAP.md), [RESEARCH.md](RESEARCH.md), and [VULKANO_TASKGRAPH_GAMEPLAN.md](VULKANO_TASKGRAPH_GAMEPLAN.md).
+Pre-alpha with roadmap Phases 1–7 complete: the project has an authoritative GPU solid/powder/liquid/gas simulation, conservative Water/Oil circulation, colored heat transport, Ice/Steam/Lava phases, Wood/Oil/Smoke combustion, a bounded coarse pressure/velocity/ambient-heat field, walls and fans, air-biased matter, direct material/field presentation, an in-tree TaskGraph egui overlay, exact diagnostics, bounded V2 saves with V1 migration, and deterministic screenshots. Phase 8 activity scheduling and measured optimization are next. See [STATUS.md](STATUS.md), [TODO.md](TODO.md), [ROADMAP.md](ROADMAP.md), [RESEARCH.md](RESEARCH.md), and [VULKANO_TASKGRAPH_GAMEPLAN.md](VULKANO_TASKGRAPH_GAMEPLAN.md).
 
 ## Build prerequisites
 
@@ -17,4 +17,4 @@ Use `just shaders` to rebuild and independently validate SPIR-V. Use `just check
 
 ## Sandbox controls
 
-Brush, Erase, Inspect, and Pan are available in the left panel; right-drag temporarily erases and middle-drag pans. The wheel zooms around the cursor. Space toggles pause, period queues one exact tick while paused, `B/E/I/H` select tools, brackets change brush radius, and number keys select materials. Save and Load use `sand.sandsave` in the working directory. Screenshot writes the first collision-safe `sand-screenshot*.png` name.
+Brush, Erase, Fan, Inspect, and Pan are available in the left panel; right-drag temporarily erases and middle-drag pans. Fan paints solid tagged walls with quantized X/Y target velocity controls, and the display selector switches among materials, pressure, velocity/positive pressure, and ambient heat. Inspect reports the selected fine Cell and its owning coarse AirCell from one synchronized read. The wheel zooms around the cursor. Space toggles pause, period queues one exact tick while paused, `B/E/F/I/H` select tools, brackets change brush radius, and number keys select materials. Save writes V2 and Load also accepts V1 through `sand.sandsave` in the working directory. Screenshot writes the first collision-safe `sand-screenshot*.png` name in material mode, including the tagged-fan color.

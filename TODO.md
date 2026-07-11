@@ -58,14 +58,24 @@ Last reviewed: 2026-07-11
 
 ## Phase 7 — Pressure, velocity, and ambient heat
 
-- [ ] Begin Phase 7 implementation only after the Phase 6 exit gate is recorded and `ROADMAP.md` is checked.
+- [x] Begin Phase 7 implementation only after the Phase 6 exit gate is recorded and `ROADMAP.md` is checked.
 - [x] Freeze AirCell ownership, solver stability, coupling, persistence V2, visualization, and acceptance fixtures before allocation.
-- [ ] Allocate canonical/scratch coarse-air fields and obstruction state through the sole TaskGraph `Resources` owner.
-- [ ] Implement stable pressure, velocity, transport, source, obstruction, fan, and cell/air coupling passes with complete access declarations.
-- [ ] Couple bounded air motion back into mobile matter without reintroducing direct Liquid/Liquid transposition.
-- [ ] Add pressure-sensitive Water/Steam hysteresis, V1-to-V2 persistence migration, field inspection, and overlays.
-- [ ] Add an independent coarse-air oracle and long-run analytic, differential, replay, wall, fan, buoyancy, and conservation gates.
-- [ ] Pass shader, workspace, validation-enabled GPU, persistence, overlay, resize, and live-window gates.
+- [x] Allocate canonical/scratch coarse-air fields and obstruction state through the sole TaskGraph `Resources` owner.
+- [x] Implement stable pressure, velocity, transport, source, obstruction, fan, and cell/air coupling passes with complete access declarations.
+- [x] Couple bounded air motion back into mobile matter without reintroducing direct Liquid/Liquid transposition.
+- [x] Add pressure-sensitive Water/Steam hysteresis, V1-to-V2 persistence migration, field inspection, and overlays.
+- [x] Add an independent coarse-air oracle and long-run analytic, differential, replay, wall, fan, buoyancy, and conservation gates.
+- [x] Pass shader, workspace, validation-enabled GPU, persistence, overlay, resize, and live-window gates.
+
+## Phase 8 — Activity scheduling and optimization
+
+- [ ] Begin Phase 8 implementation only after the Phase 7 exit gate is recorded and `ROADMAP.md` is checked.
+- [ ] Freeze dense-equivalence semantics, activity-tile/halo ownership, compaction ABI, indirect-dispatch flow, telemetry, and benchmark fixtures before allocation.
+- [ ] Establish reproducible dense Phase 7 Radeon 760M baselines and profile each TaskGraph stage.
+- [ ] Add conservative fine-tile activity and halo wakeup without suppressing live air, heat, fan, Wall-edit, proposal/source, diagnostic, or restore-poison work.
+- [ ] Add bounded GPU compaction and indirect Cell dispatch while retaining globally correct pressure/velocity/transport passes.
+- [ ] Measure packing and fusion candidates and keep only changes supported by validation and benchmark evidence.
+- [ ] Pass dense/sparse Cell, air, diagnostic, replay, poison, shader, validation-enabled GPU, live-window, and `100 ms` p95 performance gates.
 
 ## Maintenance
 

@@ -1,13 +1,17 @@
-//! Authoritative GPU cell grid and ordered matter/thermal TaskGraphs.
+//! Authoritative GPU Cell/air fields and ordered simulation TaskGraphs.
 
 use std::{
     mem::size_of,
     slice,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
 use sand_shared::{
-    Cell, DebugCounters, EditCell, MaterialId, SimPushConstants, ThermalDiagnostics,
+    AirCell, AirDimensions, Cell, DebugCounters, EditCell, MaterialId, SimPushConstants,
+    ThermalDiagnostics, checked_air_dimensions,
 };
 use thiserror::Error;
 use vulkano::{
@@ -34,7 +38,7 @@ use crate::{EditBatch, SimulationConfig};
 
 use super::GpuContext;
 
-/// A failure while creating or executing the authoritative matter graph.
+/// A failure while creating or executing authoritative Cell/air state.
 #[derive(Debug, Error)]
 pub enum SimulationError {
     /// A dimension is zero or the grid size cannot be represented by the ABI.
@@ -76,6 +80,9 @@ pub enum SimulationError {
         /// Snapshot extent.
         actual: [u32; 2],
     },
+    /// A submitted multi-buffer operation failed and may have left partial state.
+    #[error("simulation state is unusable after a submitted GPU operation failed")]
+    Poisoned,
 }
 
 #[derive(Debug)]
@@ -84,11 +91,21 @@ struct SimulationWorld {
     edits: Vec<EditCell>,
 }
 
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+enum RestoreFailureInjection {
+    #[default]
+    None,
+    BeforeSubmission,
+    AfterSubmission,
+}
+
 /// GPU-owned matter, thermal, reaction, and diagnostic simulation state.
 ///
-/// The cell buffer is the authoritative production state. Host access is
-/// limited to edit/persistence transfers and compact diagnostics; test builds
-/// add a staged cell readback helper solely for small validation worlds.
+/// The Cell buffer and canonical atmospheric A buffer are authoritative
+/// production state at every public tick boundary. Host access is limited to
+/// edit/persistence/inspection transfers and compact diagnostics; test builds
+/// add staged full-state readback solely for bounded validation worlds.
 pub struct GpuSimulation {
     resources: Arc<vulkano_taskgraph::resource::Resources>,
     queue: Arc<vulkano::device::Queue>,
@@ -96,24 +113,48 @@ pub struct GpuSimulation {
     execution_gate: Arc<Mutex<()>>,
     cells: Id<Buffer>,
     _proposals: Id<Buffer>,
+    air_a: Id<Buffer>,
+    air_b: Id<Buffer>,
+    obstruction_mask: Id<Buffer>,
     counters: Id<Buffer>,
     thermal_diagnostics: Id<Buffer>,
     transfer_readback: Id<Buffer>,
     transfer_upload: Id<Buffer>,
+    air_transfer_readback: Id<Buffer>,
+    air_transfer_upload: Id<Buffer>,
     graph: ExecutableTaskGraph<SimulationWorld>,
     edit_graph: ExecutableTaskGraph<SimulationWorld>,
     world: SimulationWorld,
     cell_count: u32,
+    air_dimensions: AirDimensions,
     tick: u32,
+    poisoned: Arc<AtomicBool>,
+    #[cfg(test)]
+    restore_failure_injection: RestoreFailureInjection,
 }
 
 pub(crate) struct SimulationRenderSource {
     pub(crate) resources: Arc<vulkano_taskgraph::resource::Resources>,
     pub(crate) flight: Id<vulkano_taskgraph::resource::Flight>,
     pub(crate) execution_gate: Arc<Mutex<()>>,
+    pub(crate) poisoned: Arc<AtomicBool>,
     pub(crate) cells: Id<Buffer>,
+    pub(crate) air: Id<Buffer>,
     pub(crate) width: u32,
     pub(crate) height: u32,
+}
+
+/// One synchronized fine Cell and its owning coarse atmospheric Cell.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct InspectedState {
+    /// Fine-grid coordinates of [`Self::cell`].
+    pub cell_coordinates: [u32; 2],
+    /// Coarse-grid coordinates of [`Self::air`].
+    pub air_coordinates: [u32; 2],
+    /// Complete authoritative fine Cell.
+    pub cell: Cell,
+    /// Complete canonical coarse AirCell from the same idle state.
+    pub air: AirCell,
 }
 
 impl GpuSimulation {
@@ -131,6 +172,12 @@ impl GpuSimulation {
                 height: config.height,
             });
         }
+        let air_dimensions = checked_air_dimensions(config.width, config.height).ok_or(
+            SimulationError::InvalidExtent {
+                width: config.width,
+                height: config.height,
+            },
+        )?;
 
         let flight_frames = context.resources().flight(context.flight()).frame_count();
         if flight_frames != 1 {
@@ -145,14 +192,20 @@ impl GpuSimulation {
         let matter_groups = [config.width.div_ceil(16), config.height.div_ceil(16)];
         let horizontal_heat_groups = [config.width.div_ceil(16), config.height.div_ceil(8)];
         let vertical_heat_groups = [config.width.div_ceil(8), config.height.div_ceil(16)];
+        let air_groups = [
+            air_dimensions.width.div_ceil(8),
+            air_dimensions.height.div_ceil(8),
+        ];
         let required_groups = [
             edit_groups
                 .max(matter_groups[0])
                 .max(horizontal_heat_groups[0])
-                .max(vertical_heat_groups[0]),
+                .max(vertical_heat_groups[0])
+                .max(air_groups[0]),
             matter_groups[1]
                 .max(horizontal_heat_groups[1])
-                .max(vertical_heat_groups[1]),
+                .max(vertical_heat_groups[1])
+                .max(air_groups[1]),
         ];
         if required_groups[0] > limits[0] || required_groups[1] > limits[1] {
             return Err(SimulationError::DispatchLimit {
@@ -205,6 +258,43 @@ impl GpuSimulation {
                 },
                 DeviceLayout::new_unsized::<[Cell]>(cell_count as u64)
                     .ok_or_else(|| SimulationError::Create("proposal layout overflow".into()))?,
+            )
+            .map_err(|error| SimulationError::Create(error.to_string()))?;
+        let air_layout = DeviceLayout::new_unsized::<[AirCell]>(air_dimensions.count as u64)
+            .ok_or_else(|| SimulationError::Create("air layout overflow".into()))?;
+        let create_air_buffer = || {
+            resources.create_buffer(
+                &BufferCreateInfo {
+                    usage: BufferUsage::STORAGE_BUFFER
+                        | BufferUsage::TRANSFER_SRC
+                        | BufferUsage::TRANSFER_DST,
+                    ..Default::default()
+                },
+                &AllocationCreateInfo {
+                    memory_type_filter: MemoryTypeFilter::PREFER_DEVICE,
+                    ..Default::default()
+                },
+                air_layout,
+            )
+        };
+        let air_a =
+            create_air_buffer().map_err(|error| SimulationError::Create(error.to_string()))?;
+        let air_b =
+            create_air_buffer().map_err(|error| SimulationError::Create(error.to_string()))?;
+        let obstruction_mask = resources
+            .create_buffer(
+                &BufferCreateInfo {
+                    usage: BufferUsage::STORAGE_BUFFER
+                        | BufferUsage::TRANSFER_SRC
+                        | BufferUsage::TRANSFER_DST,
+                    ..Default::default()
+                },
+                &AllocationCreateInfo {
+                    memory_type_filter: MemoryTypeFilter::PREFER_DEVICE,
+                    ..Default::default()
+                },
+                DeviceLayout::new_unsized::<[u32]>(air_dimensions.count as u64)
+                    .ok_or_else(|| SimulationError::Create("air mask layout overflow".into()))?,
             )
             .map_err(|error| SimulationError::Create(error.to_string()))?;
         let counters = resources
@@ -265,6 +355,37 @@ impl GpuSimulation {
                     .ok_or_else(|| SimulationError::Create("test upload layout overflow".into()))?,
             )
             .map_err(|error| SimulationError::Create(error.to_string()))?;
+        let air_transfer_readback = resources
+            .create_buffer(
+                &BufferCreateInfo {
+                    usage: BufferUsage::TRANSFER_DST,
+                    ..Default::default()
+                },
+                &AllocationCreateInfo {
+                    memory_type_filter: MemoryTypeFilter::PREFER_HOST
+                        | MemoryTypeFilter::HOST_RANDOM_ACCESS,
+                    ..Default::default()
+                },
+                DeviceLayout::new_unsized::<[AirCell]>(air_dimensions.count as u64).ok_or_else(
+                    || SimulationError::Create("air readback layout overflow".into()),
+                )?,
+            )
+            .map_err(|error| SimulationError::Create(error.to_string()))?;
+        let air_transfer_upload = resources
+            .create_buffer(
+                &BufferCreateInfo {
+                    usage: BufferUsage::TRANSFER_SRC,
+                    ..Default::default()
+                },
+                &AllocationCreateInfo {
+                    memory_type_filter: MemoryTypeFilter::PREFER_HOST
+                        | MemoryTypeFilter::HOST_SEQUENTIAL_WRITE,
+                    ..Default::default()
+                },
+                DeviceLayout::new_unsized::<[AirCell]>(air_dimensions.count as u64)
+                    .ok_or_else(|| SimulationError::Create("air upload layout overflow".into()))?,
+            )
+            .map_err(|error| SimulationError::Create(error.to_string()))?;
 
         let module = super::load_shader_module(context.device())
             .map_err(|error| SimulationError::Create(error.to_string()))?;
@@ -274,6 +395,12 @@ impl GpuSimulation {
         let thermal_evaluate_pipeline =
             create_compute_pipeline(context, &module, "thermal_evaluate")?;
         let thermal_commit_pipeline = create_compute_pipeline(context, &module, "thermal_commit")?;
+        let air_cell_couple_pipeline =
+            create_compute_pipeline(context, &module, "air_cell_couple")?;
+        let air_sources_pipeline = create_compute_pipeline(context, &module, "air_sources")?;
+        let air_pressure_pipeline = create_compute_pipeline(context, &module, "air_pressure")?;
+        let air_velocity_pipeline = create_compute_pipeline(context, &module, "air_velocity")?;
+        let air_transport_pipeline = create_compute_pipeline(context, &module, "air_transport")?;
         let statistics_pipeline = create_compute_pipeline(context, &module, "count_materials")?;
         let thermal_diagnostics_pipeline =
             create_compute_pipeline(context, &module, "thermal_diagnostics")?;
@@ -284,6 +411,9 @@ impl GpuSimulation {
         let physical_cells = resources.buffer(cells).buffer().clone();
         let physical_edits = resources.buffer(edits).buffer().clone();
         let physical_proposals = resources.buffer(proposals).buffer().clone();
+        let physical_air_a = resources.buffer(air_a).buffer().clone();
+        let physical_air_b = resources.buffer(air_b).buffer().clone();
+        let physical_obstruction_mask = resources.buffer(obstruction_mask).buffer().clone();
         let physical_counters = resources.buffer(counters).buffer().clone();
         let physical_thermal_diagnostics = resources.buffer(thermal_diagnostics).buffer().clone();
         let edit_set = DescriptorSet::new(
@@ -311,13 +441,22 @@ impl GpuSimulation {
         let matter_set = DescriptorSet::new(
             &allocator,
             &matter_pipeline.layout().set_layouts()[0],
-            &[WriteDescriptorSet::buffer(
-                0,
-                &DescriptorBufferInfo {
-                    buffer: Some(&physical_cells),
-                    ..Default::default()
-                },
-            )],
+            &[
+                WriteDescriptorSet::buffer(
+                    0,
+                    &DescriptorBufferInfo {
+                        buffer: Some(&physical_cells),
+                        ..Default::default()
+                    },
+                ),
+                WriteDescriptorSet::buffer(
+                    1,
+                    &DescriptorBufferInfo {
+                        buffer: Some(&physical_air_a),
+                        ..Default::default()
+                    },
+                ),
+            ],
             &[],
         )
         .map_err(|error| SimulationError::Create(error.to_string()))?;
@@ -356,6 +495,165 @@ impl GpuSimulation {
                     2,
                     &DescriptorBufferInfo {
                         buffer: Some(&physical_thermal_diagnostics),
+                        ..Default::default()
+                    },
+                ),
+                WriteDescriptorSet::buffer(
+                    3,
+                    &DescriptorBufferInfo {
+                        buffer: Some(&physical_air_a),
+                        ..Default::default()
+                    },
+                ),
+            ],
+            &[],
+        )
+        .map_err(|error| SimulationError::Create(error.to_string()))?;
+        let air_cell_couple_set = DescriptorSet::new(
+            &allocator,
+            &air_cell_couple_pipeline.layout().set_layouts()[0],
+            &[
+                WriteDescriptorSet::buffer(
+                    0,
+                    &DescriptorBufferInfo {
+                        buffer: Some(&physical_cells),
+                        ..Default::default()
+                    },
+                ),
+                WriteDescriptorSet::buffer(
+                    1,
+                    &DescriptorBufferInfo {
+                        buffer: Some(&physical_air_a),
+                        ..Default::default()
+                    },
+                ),
+            ],
+            &[],
+        )
+        .map_err(|error| SimulationError::Create(error.to_string()))?;
+        let air_sources_set = DescriptorSet::new(
+            &allocator,
+            &air_sources_pipeline.layout().set_layouts()[0],
+            &[
+                WriteDescriptorSet::buffer(
+                    0,
+                    &DescriptorBufferInfo {
+                        buffer: Some(&physical_cells),
+                        ..Default::default()
+                    },
+                ),
+                WriteDescriptorSet::buffer(
+                    1,
+                    &DescriptorBufferInfo {
+                        buffer: Some(&physical_proposals),
+                        ..Default::default()
+                    },
+                ),
+                WriteDescriptorSet::buffer(
+                    2,
+                    &DescriptorBufferInfo {
+                        buffer: Some(&physical_air_a),
+                        ..Default::default()
+                    },
+                ),
+                WriteDescriptorSet::buffer(
+                    3,
+                    &DescriptorBufferInfo {
+                        buffer: Some(&physical_air_b),
+                        ..Default::default()
+                    },
+                ),
+                WriteDescriptorSet::buffer(
+                    4,
+                    &DescriptorBufferInfo {
+                        buffer: Some(&physical_obstruction_mask),
+                        ..Default::default()
+                    },
+                ),
+            ],
+            &[],
+        )
+        .map_err(|error| SimulationError::Create(error.to_string()))?;
+        let air_pressure_set = DescriptorSet::new(
+            &allocator,
+            &air_pressure_pipeline.layout().set_layouts()[0],
+            &[
+                WriteDescriptorSet::buffer(
+                    0,
+                    &DescriptorBufferInfo {
+                        buffer: Some(&physical_air_b),
+                        ..Default::default()
+                    },
+                ),
+                WriteDescriptorSet::buffer(
+                    1,
+                    &DescriptorBufferInfo {
+                        buffer: Some(&physical_air_a),
+                        ..Default::default()
+                    },
+                ),
+                WriteDescriptorSet::buffer(
+                    2,
+                    &DescriptorBufferInfo {
+                        buffer: Some(&physical_obstruction_mask),
+                        ..Default::default()
+                    },
+                ),
+            ],
+            &[],
+        )
+        .map_err(|error| SimulationError::Create(error.to_string()))?;
+        let air_velocity_set = DescriptorSet::new(
+            &allocator,
+            &air_velocity_pipeline.layout().set_layouts()[0],
+            &[
+                WriteDescriptorSet::buffer(
+                    0,
+                    &DescriptorBufferInfo {
+                        buffer: Some(&physical_air_a),
+                        ..Default::default()
+                    },
+                ),
+                WriteDescriptorSet::buffer(
+                    1,
+                    &DescriptorBufferInfo {
+                        buffer: Some(&physical_air_b),
+                        ..Default::default()
+                    },
+                ),
+                WriteDescriptorSet::buffer(
+                    2,
+                    &DescriptorBufferInfo {
+                        buffer: Some(&physical_obstruction_mask),
+                        ..Default::default()
+                    },
+                ),
+            ],
+            &[],
+        )
+        .map_err(|error| SimulationError::Create(error.to_string()))?;
+        let air_transport_set = DescriptorSet::new(
+            &allocator,
+            &air_transport_pipeline.layout().set_layouts()[0],
+            &[
+                WriteDescriptorSet::buffer(
+                    0,
+                    &DescriptorBufferInfo {
+                        buffer: Some(&physical_air_b),
+                        ..Default::default()
+                    },
+                ),
+                WriteDescriptorSet::buffer(
+                    1,
+                    &DescriptorBufferInfo {
+                        buffer: Some(&physical_air_a),
+                        ..Default::default()
+                    },
+                ),
+                WriteDescriptorSet::buffer(
+                    2,
+                    &DescriptorBufferInfo {
+                        buffer: Some(&physical_obstruction_mask),
                         ..Default::default()
                     },
                 ),
@@ -466,6 +764,7 @@ impl GpuSimulation {
                     AccessTypes::COMPUTE_SHADER_STORAGE_READ
                         | AccessTypes::COMPUTE_SHADER_STORAGE_WRITE,
                 )
+                .buffer_access(air_a, AccessTypes::COMPUTE_SHADER_STORAGE_READ)
                 .build();
             task_graph
                 .add_edge(previous, node)
@@ -495,6 +794,31 @@ impl GpuSimulation {
                 .map_err(|error| SimulationError::Create(error.to_string()))?;
             previous = node;
         }
+        let air_cell_couple_node = task_graph
+            .create_task_node(
+                "cell ambient coupling",
+                QueueFamilyType::Compute,
+                ComputeTask {
+                    pipeline: air_cell_couple_pipeline,
+                    descriptor_set: air_cell_couple_set,
+                    kind: ComputeKind::Air,
+                    host_buffer: None,
+                },
+            )
+            .buffer_access(
+                cells,
+                AccessTypes::COMPUTE_SHADER_STORAGE_READ
+                    | AccessTypes::COMPUTE_SHADER_STORAGE_WRITE,
+            )
+            .buffer_access(
+                air_a,
+                AccessTypes::COMPUTE_SHADER_STORAGE_READ
+                    | AccessTypes::COMPUTE_SHADER_STORAGE_WRITE,
+            )
+            .build();
+        task_graph
+            .add_edge(previous, air_cell_couple_node)
+            .map_err(|error| SimulationError::Create(error.to_string()))?;
         let thermal_evaluate_node = task_graph
             .create_task_node(
                 "thermal evaluate",
@@ -508,6 +832,7 @@ impl GpuSimulation {
             )
             .buffer_access(cells, AccessTypes::COMPUTE_SHADER_STORAGE_READ)
             .buffer_access(proposals, AccessTypes::COMPUTE_SHADER_STORAGE_WRITE)
+            .buffer_access(air_a, AccessTypes::COMPUTE_SHADER_STORAGE_READ)
             .buffer_access(
                 thermal_diagnostics,
                 AccessTypes::COMPUTE_SHADER_STORAGE_READ
@@ -515,7 +840,27 @@ impl GpuSimulation {
             )
             .build();
         task_graph
-            .add_edge(previous, thermal_evaluate_node)
+            .add_edge(air_cell_couple_node, thermal_evaluate_node)
+            .map_err(|error| SimulationError::Create(error.to_string()))?;
+        let air_sources_node = task_graph
+            .create_task_node(
+                "air sources and obstruction",
+                QueueFamilyType::Compute,
+                ComputeTask {
+                    pipeline: air_sources_pipeline,
+                    descriptor_set: air_sources_set,
+                    kind: ComputeKind::Air,
+                    host_buffer: None,
+                },
+            )
+            .buffer_access(cells, AccessTypes::COMPUTE_SHADER_STORAGE_READ)
+            .buffer_access(proposals, AccessTypes::COMPUTE_SHADER_STORAGE_READ)
+            .buffer_access(air_a, AccessTypes::COMPUTE_SHADER_STORAGE_READ)
+            .buffer_access(air_b, AccessTypes::COMPUTE_SHADER_STORAGE_WRITE)
+            .buffer_access(obstruction_mask, AccessTypes::COMPUTE_SHADER_STORAGE_WRITE)
+            .build();
+        task_graph
+            .add_edge(thermal_evaluate_node, air_sources_node)
             .map_err(|error| SimulationError::Create(error.to_string()))?;
         let thermal_commit_node = task_graph
             .create_task_node(
@@ -532,7 +877,61 @@ impl GpuSimulation {
             .buffer_access(proposals, AccessTypes::COMPUTE_SHADER_STORAGE_READ)
             .build();
         task_graph
-            .add_edge(thermal_evaluate_node, thermal_commit_node)
+            .add_edge(air_sources_node, thermal_commit_node)
+            .map_err(|error| SimulationError::Create(error.to_string()))?;
+        let air_pressure_node = task_graph
+            .create_task_node(
+                "air pressure",
+                QueueFamilyType::Compute,
+                ComputeTask {
+                    pipeline: air_pressure_pipeline,
+                    descriptor_set: air_pressure_set,
+                    kind: ComputeKind::Air,
+                    host_buffer: None,
+                },
+            )
+            .buffer_access(air_b, AccessTypes::COMPUTE_SHADER_STORAGE_READ)
+            .buffer_access(air_a, AccessTypes::COMPUTE_SHADER_STORAGE_WRITE)
+            .buffer_access(obstruction_mask, AccessTypes::COMPUTE_SHADER_STORAGE_READ)
+            .build();
+        task_graph
+            .add_edge(thermal_commit_node, air_pressure_node)
+            .map_err(|error| SimulationError::Create(error.to_string()))?;
+        let air_velocity_node = task_graph
+            .create_task_node(
+                "air velocity",
+                QueueFamilyType::Compute,
+                ComputeTask {
+                    pipeline: air_velocity_pipeline,
+                    descriptor_set: air_velocity_set,
+                    kind: ComputeKind::Air,
+                    host_buffer: None,
+                },
+            )
+            .buffer_access(air_a, AccessTypes::COMPUTE_SHADER_STORAGE_READ)
+            .buffer_access(air_b, AccessTypes::COMPUTE_SHADER_STORAGE_WRITE)
+            .buffer_access(obstruction_mask, AccessTypes::COMPUTE_SHADER_STORAGE_READ)
+            .build();
+        task_graph
+            .add_edge(air_pressure_node, air_velocity_node)
+            .map_err(|error| SimulationError::Create(error.to_string()))?;
+        let air_transport_node = task_graph
+            .create_task_node(
+                "air transport",
+                QueueFamilyType::Compute,
+                ComputeTask {
+                    pipeline: air_transport_pipeline,
+                    descriptor_set: air_transport_set,
+                    kind: ComputeKind::Air,
+                    host_buffer: None,
+                },
+            )
+            .buffer_access(air_b, AccessTypes::COMPUTE_SHADER_STORAGE_READ)
+            .buffer_access(air_a, AccessTypes::COMPUTE_SHADER_STORAGE_WRITE)
+            .buffer_access(obstruction_mask, AccessTypes::COMPUTE_SHADER_STORAGE_READ)
+            .build();
+        task_graph
+            .add_edge(air_velocity_node, air_transport_node)
             .map_err(|error| SimulationError::Create(error.to_string()))?;
         let statistics_node = task_graph
             .create_task_node(
@@ -553,7 +952,7 @@ impl GpuSimulation {
             )
             .build();
         task_graph
-            .add_edge(thermal_commit_node, statistics_node)
+            .add_edge(air_transport_node, statistics_node)
             .map_err(|error| SimulationError::Create(error.to_string()))?;
         let thermal_diagnostics_node = task_graph
             .create_task_node(
@@ -578,15 +977,20 @@ impl GpuSimulation {
             .map_err(|error| SimulationError::Create(error.to_string()))?;
 
         // SAFETY: every node uses the context's compute-capable queue and only
-        // accesses buffers from the same Resources collection. The linear
-        // edges totally order every conflicting grid access through edits,
-        // matter, four disjoint thermal colors, evaluate, commit, statistics,
-        // and diagnostics. Within one heat color, the selected-axis pair start
-        // has fixed parity and stride two while the other coordinate is unique,
-        // so no two invocations own the same Cell. Evaluate fully overwrites
-        // one proposal per checked index before commit reads it. Its declared
-        // host diagnostic reset and statistics' host counter reset are flushed
-        // before their queue-family-scope atomic dispatches.
+        // accesses buffers from the same Resources collection. The 18-node
+        // linear edge chain orders all Cell conflicts through edits, four
+        // matter partitions, four disjoint heat colors, coupling, evaluate,
+        // sources, commit, and both scans. It also orders canonical A from the
+        // matter reads through coupling's read/write and evaluate/source reads,
+        // then B/mask source writes -> pressure B/mask reads and A write ->
+        // velocity A/mask reads and B write -> transport B/mask reads and final
+        // canonical A write. One coarse invocation uniquely owns its clipped
+        // fine block and A destination during coupling, and each air/source
+        // pass uniquely owns its complete destination AirCell/mask word. Within
+        // one heat color, fixed pair parity and stride two exclude Cell overlap.
+        // Evaluate fully overwrites one proposal per checked index before both
+        // sources and commit read it. Declared host diagnostic/counter resets
+        // are flushed before their queue-family-scope atomic dispatches.
         let graph = unsafe {
             task_graph.compile(&CompileInfo {
                 queues: &[context.queue()],
@@ -678,10 +1082,15 @@ impl GpuSimulation {
             execution_gate: context.execution_gate().clone(),
             cells,
             _proposals: proposals,
+            air_a,
+            air_b,
+            obstruction_mask,
             counters,
             thermal_diagnostics,
             transfer_readback,
             transfer_upload,
+            air_transfer_readback,
+            air_transfer_upload,
             graph,
             edit_graph,
             world: SimulationWorld {
@@ -694,9 +1103,14 @@ impl GpuSimulation {
                 edits: Vec::new(),
             },
             cell_count,
+            air_dimensions,
             tick: 0,
+            poisoned: Arc::new(AtomicBool::new(false)),
+            #[cfg(test)]
+            restore_failure_injection: RestoreFailureInjection::None,
         };
 
+        simulation.initialize_air()?;
         let initialize = EditBatch {
             edits: (0..cell_count)
                 .map(|index| EditCell {
@@ -710,6 +1124,57 @@ impl GpuSimulation {
         simulation.step(&initialize)?;
         simulation.tick = 0;
         Ok(simulation)
+    }
+
+    fn initialize_air(&self) -> Result<(), SimulationError> {
+        use vulkano_taskgraph::command_buffer::FillBufferInfo;
+
+        let gate = self.execution_gate.clone();
+        let _execution = gate.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        self.resources
+            .flight(self.flight)
+            .wait_idle()
+            .map_err(|error| SimulationError::FlightWait(error.to_string()))?;
+        // SAFETY: construction has not exposed the simulation, the flight is
+        // idle, and all three complete fill writes name exact buffers from this
+        // Resources collection with TRANSFER_DST usage. Pinned TaskGraph tracks
+        // buffer fills at COPY/TRANSFER_WRITE (CLEAR is image-only there).
+        unsafe {
+            vulkano_taskgraph::execute(
+                &self.queue,
+                &self.resources,
+                self.flight,
+                |command_buffer, _context| {
+                    // SAFETY: every complete buffer write is declared below;
+                    // zero bits are canonical AirCell and obstruction defaults.
+                    command_buffer.fill_buffer(&FillBufferInfo {
+                        dst_buffer: self.air_a,
+                        ..Default::default()
+                    });
+                    command_buffer.fill_buffer(&FillBufferInfo {
+                        dst_buffer: self.air_b,
+                        ..Default::default()
+                    });
+                    command_buffer.fill_buffer(&FillBufferInfo {
+                        dst_buffer: self.obstruction_mask,
+                        ..Default::default()
+                    });
+                    Ok(())
+                },
+                [],
+                [
+                    (self.air_a, AccessTypes::COPY_TRANSFER_WRITE),
+                    (self.air_b, AccessTypes::COPY_TRANSFER_WRITE),
+                    (self.obstruction_mask, AccessTypes::COPY_TRANSFER_WRITE),
+                ],
+                [],
+            )
+        }
+        .map_err(|error| SimulationError::Execute(error.to_string()))?;
+        self.resources
+            .flight(self.flight)
+            .wait_idle()
+            .map_err(|error| SimulationError::FlightWait(error.to_string()))
     }
 
     /// Creates a new authoritative allocation restored from a validated snapshot.
@@ -729,8 +1194,9 @@ impl GpuSimulation {
         Ok(simulation)
     }
 
-    /// Uploads edits and executes matter, thermal, reaction, and diagnostic phases.
+    /// Uploads edits and executes matter, thermal, air, reaction, and diagnostic phases.
     pub fn step(&mut self, edits: &EditBatch) -> Result<(), SimulationError> {
+        self.ensure_usable()?;
         let gate = self.execution_gate.clone();
         let _execution = gate.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         self.resources
@@ -756,6 +1222,7 @@ impl GpuSimulation {
 
     /// Applies edits and refreshes current diagnostics without simulating or advancing the tick.
     pub fn apply_edits(&mut self, edits: &EditBatch) -> Result<(), SimulationError> {
+        self.ensure_usable()?;
         let gate = self.execution_gate.clone();
         let _execution = gate.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         self.resources
@@ -778,21 +1245,25 @@ impl GpuSimulation {
 
     /// Captures a complete validated snapshot through an explicit staged transfer.
     pub fn snapshot(&self) -> Result<Snapshot, SimulationError> {
+        self.ensure_usable()?;
         let gate = self.execution_gate.clone();
         let _execution = gate.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         let cells = self.read_cells_locked()?;
-        Snapshot::new(
+        let air_cells = self.read_air_locked()?;
+        Snapshot::new_with_air(
             self.world.constants.width,
             self.world.constants.height,
             self.world.constants.seed,
             self.tick,
             cells,
+            air_cells,
         )
         .map_err(Into::into)
     }
 
     /// Restores a same-sized validated snapshot without advancing its tick.
     pub fn restore_snapshot(&mut self, snapshot: &Snapshot) -> Result<(), SimulationError> {
+        self.ensure_usable()?;
         let expected = [self.world.constants.width, self.world.constants.height];
         let actual = [snapshot.width(), snapshot.height()];
         if actual != expected {
@@ -804,12 +1275,24 @@ impl GpuSimulation {
             .flight(self.flight)
             .wait_idle()
             .map_err(|error| SimulationError::FlightWait(error.to_string()))?;
+        #[cfg(test)]
+        if self.restore_failure_injection == RestoreFailureInjection::BeforeSubmission {
+            self.restore_failure_injection = RestoreFailureInjection::None;
+            return Err(SimulationError::Execute(
+                "injected pre-submission restore failure".into(),
+            ));
+        }
         let cells = snapshot.cells();
+        let air_cells = snapshot.air_cells();
+        debug_assert_eq!(snapshot.air_width(), self.air_dimensions.width);
+        debug_assert_eq!(snapshot.air_height(), self.air_dimensions.height);
+        debug_assert_eq!(air_cells.len(), self.air_dimensions.count as usize);
         let counters = counters_for_cells(cells);
-        // SAFETY: the gate and idle wait exclude all other grid/diagnostic use.
-        // Every host write and complete transfer access is declared; staging
-        // and authoritative allocations have identical Cell layouts.
-        unsafe {
+        // SAFETY: the gate and idle wait exclude all other authoritative use.
+        // The only pre-submit host writes target private staging allocations;
+        // every complete transfer access is declared, and the Cell/AirCell
+        // staging and authoritative allocations have identical layouts.
+        let execute_result = unsafe {
             vulkano_taskgraph::execute(
                 &self.queue,
                 &self.resources,
@@ -819,9 +1302,10 @@ impl GpuSimulation {
                     context
                         .write_buffer::<[Cell]>(self.transfer_upload, ..byte_len)
                         .copy_from_slice(cells);
-                    *context.write_buffer::<DebugCounters>(self.counters, ..) = counters;
-                    *context.write_buffer::<ThermalDiagnostics>(self.thermal_diagnostics, ..) =
-                        ThermalDiagnostics::default();
+                    let air_byte_len = std::mem::size_of_val(air_cells) as u64;
+                    context
+                        .write_buffer::<[AirCell]>(self.air_transfer_upload, ..air_byte_len)
+                        .copy_from_slice(air_cells);
                     // SAFETY: exact declared equal-sized source/destination IDs;
                     // the default region copies the complete validated world.
                     command_buffer.copy_buffer(
@@ -831,25 +1315,97 @@ impl GpuSimulation {
                             ..Default::default()
                         },
                     );
+                    // SAFETY: canonical and scratch air destinations have the
+                    // exact same complete AirCell layout as the declared upload.
+                    command_buffer.copy_buffer(
+                        &vulkano_taskgraph::command_buffer::CopyBufferInfo {
+                            src_buffer: self.air_transfer_upload,
+                            dst_buffer: self.air_a,
+                            ..Default::default()
+                        },
+                    );
+                    command_buffer.copy_buffer(
+                        &vulkano_taskgraph::command_buffer::CopyBufferInfo {
+                            src_buffer: self.air_transfer_upload,
+                            dst_buffer: self.air_b,
+                            ..Default::default()
+                        },
+                    );
+                    // SAFETY: the complete obstruction scratch write is
+                    // declared and zero is its only valid empty encoding.
+                    command_buffer.fill_buffer(
+                        &vulkano_taskgraph::command_buffer::FillBufferInfo {
+                            dst_buffer: self.obstruction_mask,
+                            ..Default::default()
+                        },
+                    );
                     Ok(())
                 },
                 [
                     (self.transfer_upload, HostAccessType::Write),
-                    (self.counters, HostAccessType::Write),
-                    (self.thermal_diagnostics, HostAccessType::Write),
+                    (self.air_transfer_upload, HostAccessType::Write),
                 ],
                 [
                     (self.transfer_upload, AccessTypes::COPY_TRANSFER_READ),
                     (self.cells, AccessTypes::COPY_TRANSFER_WRITE),
+                    (self.air_transfer_upload, AccessTypes::COPY_TRANSFER_READ),
+                    (self.air_a, AccessTypes::COPY_TRANSFER_WRITE),
+                    (self.air_b, AccessTypes::COPY_TRANSFER_WRITE),
+                    (self.obstruction_mask, AccessTypes::COPY_TRANSFER_WRITE),
                 ],
                 [],
             )
+        };
+        if let Err(error) = execute_result {
+            self.mark_poisoned();
+            return Err(SimulationError::Execute(error.to_string()));
         }
-        .map_err(|error| SimulationError::Execute(error.to_string()))?;
-        self.resources
-            .flight(self.flight)
-            .wait_idle()
-            .map_err(|error| SimulationError::FlightWait(error.to_string()))?;
+        #[cfg(test)]
+        if self.restore_failure_injection == RestoreFailureInjection::AfterSubmission {
+            self.restore_failure_injection = RestoreFailureInjection::None;
+            self.mark_poisoned();
+            return Err(SimulationError::Execute(
+                "injected post-submission restore failure".into(),
+            ));
+        }
+        if let Err(error) = self.resources.flight(self.flight).wait_idle() {
+            self.mark_poisoned();
+            return Err(SimulationError::FlightWait(error.to_string()));
+        }
+
+        // The canonical multi-buffer copy is complete. Publish its derived
+        // host-visible diagnostics while the same gate still excludes every
+        // reader. A failure from this point cannot roll the canonical buffers
+        // back, so it poisons the simulation before seed/tick publication.
+        let diagnostics_result = unsafe {
+            // SAFETY: both complete host writes are declared, the flight is
+            // idle, and the execution gate excludes their compute/read users.
+            vulkano_taskgraph::execute(
+                &self.queue,
+                &self.resources,
+                self.flight,
+                |_command_buffer, context| {
+                    *context.write_buffer::<DebugCounters>(self.counters, ..) = counters;
+                    *context.write_buffer::<ThermalDiagnostics>(self.thermal_diagnostics, ..) =
+                        ThermalDiagnostics::default();
+                    Ok(())
+                },
+                [
+                    (self.counters, HostAccessType::Write),
+                    (self.thermal_diagnostics, HostAccessType::Write),
+                ],
+                [],
+                [],
+            )
+        };
+        if let Err(error) = diagnostics_result {
+            self.mark_poisoned();
+            return Err(SimulationError::Execute(error.to_string()));
+        }
+        if let Err(error) = self.resources.flight(self.flight).wait_idle() {
+            self.mark_poisoned();
+            return Err(SimulationError::FlightWait(error.to_string()));
+        }
         self.world.constants.seed = snapshot.seed();
         self.world.constants.edit_count = 0;
         self.world.edits.clear();
@@ -859,24 +1415,40 @@ impl GpuSimulation {
 
     /// Reads one cell through the explicit inspector staging path.
     pub fn inspect_cell(&self, index: u32) -> Result<Option<Cell>, SimulationError> {
+        Ok(self.inspect_state(index)?.map(|state| state.cell))
+    }
+
+    /// Reads one fine Cell and its canonical coarse AirCell from one idle state.
+    pub fn inspect_state(&self, index: u32) -> Result<Option<InspectedState>, SimulationError> {
+        self.ensure_usable()?;
         if index >= self.cell_count {
             return Ok(None);
         }
+        let x = index % self.world.constants.width;
+        let y = index / self.world.constants.width;
+        let air_coordinates = [x / sand_shared::AIR_SCALE, y / sand_shared::AIR_SCALE];
+        let air_index = air_coordinates[1] * self.air_dimensions.width + air_coordinates[0];
         let gate = self.execution_gate.clone();
         let _execution = gate.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         self.resources
             .flight(self.flight)
             .wait_idle()
             .map_err(|error| SimulationError::FlightWait(error.to_string()))?;
-        let region = [vulkano_taskgraph::command_buffer::BufferCopy {
+        let cell_region = [vulkano_taskgraph::command_buffer::BufferCopy {
             src_offset: index as u64 * size_of::<Cell>() as u64,
             dst_offset: 0,
             size: size_of::<Cell>() as u64,
             ..Default::default()
         }];
-        // SAFETY: the gate/idle wait exclude other access, the exact source and
-        // staging destination are declared, and the checked Cell-sized region
-        // lies wholly inside both allocations.
+        let air_region = [vulkano_taskgraph::command_buffer::BufferCopy {
+            src_offset: air_index as u64 * size_of::<AirCell>() as u64,
+            dst_offset: 0,
+            size: size_of::<AirCell>() as u64,
+            ..Default::default()
+        }];
+        // SAFETY: the gate/idle wait exclude other access, both exact sources
+        // and staging destinations are declared, and the checked typed regions
+        // lie wholly inside their corresponding allocations.
         unsafe {
             vulkano_taskgraph::execute(
                 &self.queue,
@@ -888,7 +1460,15 @@ impl GpuSimulation {
                         &vulkano_taskgraph::command_buffer::CopyBufferInfo {
                             src_buffer: self.cells,
                             dst_buffer: self.transfer_readback,
-                            regions: &region,
+                            regions: &cell_region,
+                            ..Default::default()
+                        },
+                    );
+                    command_buffer.copy_buffer(
+                        &vulkano_taskgraph::command_buffer::CopyBufferInfo {
+                            src_buffer: self.air_a,
+                            dst_buffer: self.air_transfer_readback,
+                            regions: &air_region,
                             ..Default::default()
                         },
                     );
@@ -898,6 +1478,8 @@ impl GpuSimulation {
                 [
                     (self.cells, AccessTypes::COPY_TRANSFER_READ),
                     (self.transfer_readback, AccessTypes::COPY_TRANSFER_WRITE),
+                    (self.air_a, AccessTypes::COPY_TRANSFER_READ),
+                    (self.air_transfer_readback, AccessTypes::COPY_TRANSFER_WRITE),
                 ],
                 [],
             )
@@ -908,8 +1490,9 @@ impl GpuSimulation {
             .wait_idle()
             .map_err(|error| SimulationError::FlightWait(error.to_string()))?;
         let mut cell = Cell::default();
+        let mut air = AirCell::default();
         // SAFETY: the copy is complete and this separately declared host read
-        // covers exactly the first staged Cell.
+        // covers exactly the first staged Cell and AirCell.
         unsafe {
             vulkano_taskgraph::execute(
                 &self.queue,
@@ -918,15 +1501,27 @@ impl GpuSimulation {
                 |_command_buffer, context| {
                     cell = *context
                         .read_buffer::<Cell>(self.transfer_readback, ..size_of::<Cell>() as u64);
+                    air = *context.read_buffer::<AirCell>(
+                        self.air_transfer_readback,
+                        ..size_of::<AirCell>() as u64,
+                    );
                     Ok(())
                 },
-                [(self.transfer_readback, HostAccessType::Read)],
+                [
+                    (self.transfer_readback, HostAccessType::Read),
+                    (self.air_transfer_readback, HostAccessType::Read),
+                ],
                 [],
                 [],
             )
         }
         .map_err(|error| SimulationError::Execute(error.to_string()))?;
-        Ok(Some(cell))
+        Ok(Some(InspectedState {
+            cell_coordinates: [x, y],
+            air_coordinates,
+            cell,
+            air,
+        }))
     }
 
     /// Returns the number of completed simulation ticks.
@@ -934,11 +1529,17 @@ impl GpuSimulation {
         self.tick
     }
 
+    /// Returns the checked coarse atmospheric extent and element count.
+    pub const fn air_dimensions(&self) -> AirDimensions {
+        self.air_dimensions
+    }
+
     /// Waits for the statistics pass and returns the latest compact counters.
     ///
     /// This reads only the dedicated diagnostic buffer; the authoritative grid
     /// remains GPU-owned. Call it at a debug cadence because it waits the flight.
     pub fn debug_counters(&self) -> Result<DebugCounters, SimulationError> {
+        self.ensure_usable()?;
         let gate = self.execution_gate.clone();
         let _execution = gate.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         self.resources
@@ -974,6 +1575,7 @@ impl GpuSimulation {
     /// any thermal rule. Like material counters, this explicit debug read waits
     /// the shared flight and never maps the authoritative grid.
     pub fn thermal_diagnostics(&self) -> Result<ThermalDiagnostics, SimulationError> {
+        self.ensure_usable()?;
         let gate = self.execution_gate.clone();
         let _execution = gate.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         self.resources
@@ -1008,7 +1610,9 @@ impl GpuSimulation {
             resources: self.resources.clone(),
             flight: self.flight,
             execution_gate: self.execution_gate.clone(),
+            poisoned: self.poisoned.clone(),
             cells: self.cells,
+            air: self.air_a,
             width: self.world.constants.width,
             height: self.world.constants.height,
         }
@@ -1072,8 +1676,69 @@ impl GpuSimulation {
         Ok(output)
     }
 
+    fn read_air_locked(&self) -> Result<Vec<AirCell>, SimulationError> {
+        self.resources
+            .flight(self.flight)
+            .wait_idle()
+            .map_err(|error| SimulationError::FlightWait(error.to_string()))?;
+        // SAFETY: the caller holds the shared execution gate and the flight is
+        // idle. Canonical A and its exact equal-sized staging destination have
+        // compatible transfer usages and complete declared accesses.
+        unsafe {
+            vulkano_taskgraph::execute(
+                &self.queue,
+                &self.resources,
+                self.flight,
+                |command_buffer, _context| {
+                    // SAFETY: the default region copies both equal-sized complete buffers.
+                    command_buffer.copy_buffer(
+                        &vulkano_taskgraph::command_buffer::CopyBufferInfo {
+                            src_buffer: self.air_a,
+                            dst_buffer: self.air_transfer_readback,
+                            ..Default::default()
+                        },
+                    );
+                    Ok(())
+                },
+                [],
+                [
+                    (self.air_a, AccessTypes::COPY_TRANSFER_READ),
+                    (self.air_transfer_readback, AccessTypes::COPY_TRANSFER_WRITE),
+                ],
+                [],
+            )
+        }
+        .map_err(|error| SimulationError::Execute(error.to_string()))?;
+        self.resources
+            .flight(self.flight)
+            .wait_idle()
+            .map_err(|error| SimulationError::FlightWait(error.to_string()))?;
+        let mut output = Vec::new();
+        // SAFETY: the canonical-air copy is complete and this complete host
+        // read is separately declared before TaskContext maps the staging ID.
+        unsafe {
+            vulkano_taskgraph::execute(
+                &self.queue,
+                &self.resources,
+                self.flight,
+                |_command_buffer, context| {
+                    output = context
+                        .read_buffer::<[AirCell]>(self.air_transfer_readback, ..)
+                        .to_vec();
+                    Ok(())
+                },
+                [(self.air_transfer_readback, HostAccessType::Read)],
+                [],
+                [],
+            )
+        }
+        .map_err(|error| SimulationError::Execute(error.to_string()))?;
+        Ok(output)
+    }
+
     #[cfg(test)]
     fn overwrite_cells_for_test(&self, cells: &[Cell]) -> Result<(), SimulationError> {
+        self.ensure_usable()?;
         use vulkano_taskgraph::command_buffer::CopyBufferInfo;
 
         assert_eq!(cells.len(), self.cell_count as usize);
@@ -1120,6 +1785,74 @@ impl GpuSimulation {
             .map_err(|error| SimulationError::FlightWait(error.to_string()))
     }
 
+    #[cfg(test)]
+    pub(crate) fn overwrite_air_for_test(&self, air: &[AirCell]) -> Result<(), SimulationError> {
+        use vulkano_taskgraph::command_buffer::{CopyBufferInfo, FillBufferInfo};
+
+        self.ensure_usable()?;
+        assert_eq!(air.len(), self.air_dimensions.count as usize);
+        let gate = self.execution_gate.clone();
+        let _execution = gate.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        self.resources
+            .flight(self.flight)
+            .wait_idle()
+            .map_err(|error| SimulationError::FlightWait(error.to_string()))?;
+        // SAFETY: the test owns the idle simulation; the exact complete host
+        // upload and both equal-sized copy destinations are declared below.
+        unsafe {
+            vulkano_taskgraph::execute(
+                &self.queue,
+                &self.resources,
+                self.flight,
+                |command_buffer, context| {
+                    let byte_len = std::mem::size_of_val(air) as u64;
+                    context
+                        .write_buffer::<[AirCell]>(self.air_transfer_upload, ..byte_len)
+                        .copy_from_slice(air);
+                    // SAFETY: source/destination layouts and complete accesses match.
+                    command_buffer.copy_buffer(&CopyBufferInfo {
+                        src_buffer: self.air_transfer_upload,
+                        dst_buffer: self.air_a,
+                        ..Default::default()
+                    });
+                    command_buffer.copy_buffer(&CopyBufferInfo {
+                        src_buffer: self.air_transfer_upload,
+                        dst_buffer: self.air_b,
+                        ..Default::default()
+                    });
+                    command_buffer.fill_buffer(&FillBufferInfo {
+                        dst_buffer: self.obstruction_mask,
+                        ..Default::default()
+                    });
+                    Ok(())
+                },
+                [(self.air_transfer_upload, HostAccessType::Write)],
+                [
+                    (self.air_transfer_upload, AccessTypes::COPY_TRANSFER_READ),
+                    (self.air_a, AccessTypes::COPY_TRANSFER_WRITE),
+                    (self.air_b, AccessTypes::COPY_TRANSFER_WRITE),
+                    (self.obstruction_mask, AccessTypes::COPY_TRANSFER_WRITE),
+                ],
+                [],
+            )
+        }
+        .map_err(|error| SimulationError::Execute(error.to_string()))?;
+        self.resources
+            .flight(self.flight)
+            .wait_idle()
+            .map_err(|error| SimulationError::FlightWait(error.to_string()))
+    }
+
+    #[cfg(test)]
+    fn inject_restore_failure_for_test(&mut self, point: RestoreFailureInjection) {
+        self.restore_failure_injection = point;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn inject_post_submission_restore_failure_for_test(&mut self) {
+        self.inject_restore_failure_for_test(RestoreFailureInjection::AfterSubmission);
+    }
+
     /// Reads the authoritative cells after waiting idle for differential tests.
     ///
     /// This deliberately compiles a separate declared host-read graph and is
@@ -1127,9 +1860,32 @@ impl GpuSimulation {
     #[doc(hidden)]
     #[cfg(test)]
     pub fn readback_for_test(&self) -> Result<Vec<Cell>, SimulationError> {
+        self.ensure_usable()?;
         let gate = self.execution_gate.clone();
         let _execution = gate.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         self.read_cells_locked()
+    }
+
+    /// Reads canonical atmospheric state after waiting idle for differential tests.
+    #[doc(hidden)]
+    #[cfg(test)]
+    pub fn readback_air_for_test(&self) -> Result<Vec<AirCell>, SimulationError> {
+        self.ensure_usable()?;
+        let gate = self.execution_gate.clone();
+        let _execution = gate.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        self.read_air_locked()
+    }
+
+    fn ensure_usable(&self) -> Result<(), SimulationError> {
+        if self.poisoned.load(Ordering::Acquire) {
+            Err(SimulationError::Poisoned)
+        } else {
+            Ok(())
+        }
+    }
+
+    fn mark_poisoned(&self) {
+        self.poisoned.store(true, Ordering::Release);
     }
 }
 
@@ -1182,6 +1938,7 @@ enum ComputeKind {
     ThermalPair(u32),
     ThermalEvaluate,
     ThermalCommit,
+    Air,
     Statistics,
     ThermalDiagnostics { reset: bool },
 }
@@ -1235,6 +1992,11 @@ impl Task for ComputeTask {
             | ComputeKind::ThermalDiagnostics { .. } => {
                 [(constants.width * constants.height).div_ceil(64), 1, 1]
             }
+            ComputeKind::Air => [
+                constants.width.div_ceil(32),
+                constants.height.div_ceil(32),
+                1,
+            ],
         };
         if groups[0] == 0 || groups[1] == 0 {
             return Ok(());
@@ -1293,6 +2055,7 @@ impl ComputeTask {
             ComputeKind::Matter(_)
             | ComputeKind::ThermalPair(_)
             | ComputeKind::ThermalCommit
+            | ComputeKind::Air
             | ComputeKind::ThermalDiagnostics { reset: false } => {
                 unreachable!("non-resetting compute tasks do not map host buffers")
             }
@@ -1320,6 +2083,7 @@ mod tests {
         gpu_preserves_opaque_cell_payloads();
         snapshot_inspector_and_paused_edits_round_trip();
         phase_six_custom_gpu_acceptance();
+        phase_seven_custom_gpu_acceptance();
 
         for (name, width, height, cells, ticks) in scenarios() {
             let context = GpuContext::headless(super::super::GpuContextConfig {
@@ -1357,11 +2121,14 @@ mod tests {
             for tick in 0..ticks {
                 gpu.step(if tick == 0 { &initial } else { &no_edits })
                     .expect("GPU tick");
-                cpu.tick(tick, 17);
-                if name.starts_with("phase4 ") || name.starts_with("phase6 ") {
-                    let gpu_cells = gpu.readback_for_test().expect("per-tick readback");
-                    assert_cells_match(&format!("{name} at tick {tick}"), &gpu_cells, cpu.cells());
-                }
+                cpu.tick_phase_seven(tick, 17);
+                let tick_name = format!("{name} at tick {tick}");
+                let gpu_cells = gpu.readback_for_test().expect("per-tick cell readback");
+                assert_cells_match(&tick_name, &gpu_cells, cpu.cells());
+                let gpu_air = gpu
+                    .readback_air_for_test()
+                    .expect("per-tick canonical-air readback");
+                assert_air_matches(&tick_name, &gpu_air, cpu.air_cells());
             }
             let gpu_cells = gpu.readback_for_test().expect("readback");
             assert_cells_match(name, &gpu_cells, cpu.cells());
@@ -1397,6 +2164,696 @@ mod tests {
         custom_fire_extinction_is_bounded(&context);
         custom_mid_burn_snapshot_replays(&context);
         custom_event_diagnostics_are_exact(&context);
+    }
+
+    fn phase_seven_custom_gpu_acceptance() {
+        let context = GpuContext::headless(super::super::GpuContextConfig {
+            validation: true,
+            ..Default::default()
+        })
+        .expect("Phase 7 acceptance GPU context");
+        custom_pressure_pulse_is_analytic_and_dissipative(&context);
+        custom_walls_block_air_and_preserve_tangential_flow(&context);
+        custom_fan_and_fire_drive_air(&context);
+        custom_oil_ignition_impulse_is_exact_and_one_shot(&context);
+        custom_pressure_shift_thresholds_are_exact(&context);
+        custom_odd_partial_and_tiny_air_grids_match_reference(&context);
+        custom_mid_convection_snapshot_replays_cells_and_air(&context);
+        custom_air_does_not_reintroduce_liquid_transposition(&context);
+        custom_restore_failure_boundaries_are_transactional(&context);
+        custom_worst_air_mode_is_bounded_for_2048_ticks(&context);
+    }
+
+    fn custom_pressure_pulse_is_analytic_and_dissipative(context: &GpuContext) {
+        const WIDTH: u32 = 20;
+        const HEIGHT: u32 = 20;
+        const SEED: u32 = 0x7000_0001;
+        let cells = vec![Cell::default(); (WIDTH * HEIGHT) as usize];
+        let (mut gpu, mut reference) = custom_world(context, WIDTH, HEIGHT, SEED, &cells);
+        let mut initial_air = vec![AirCell::default(); reference.air_cells().len()];
+        let center = (2 * reference.air_width() + 2) as usize;
+        initial_air[center].pressure = 8.0;
+        install_air(&gpu, &mut reference, &initial_air);
+        let initial_norm = air_norm(&initial_air);
+
+        step_custom(&mut gpu, &mut reference, 0, SEED, "analytic pressure pulse");
+        let after_one = gpu
+            .readback_air_for_test()
+            .expect("one-tick pressure-pulse air");
+        let expected_center = (255.0_f32 / 256.0 * 8.0) * (1.0 - 4.0 / 32.0);
+        assert!(
+            (after_one[center].pressure - expected_center).abs() <= 1.0e-6,
+            "center pressure {} did not match analytic {expected_center}",
+            after_one[center].pressure,
+        );
+        let west = (2 * reference.air_width() + 1) as usize;
+        let expected_neighbor = (255.0_f32 / 256.0 * 8.0) / 32.0;
+        assert!(
+            (after_one[west].pressure - expected_neighbor).abs() <= 1.0e-6,
+            "neighbor pressure {} did not match analytic {expected_neighbor}",
+            after_one[west].pressure,
+        );
+
+        for tick in 1..2_048 {
+            gpu.step(&EditBatch::default())
+                .expect("long pressure-pulse GPU tick");
+            reference.tick_phase_seven(tick, SEED);
+            if tick % 256 == 255 || tick == 2_047 {
+                assert_gpu_state_matches_reference(
+                    &format!("pressure pulse long run tick {tick}"),
+                    &gpu,
+                    &reference,
+                );
+            }
+        }
+        let final_air = gpu
+            .readback_air_for_test()
+            .expect("long pressure-pulse air");
+        assert_air_is_finite_and_bounded("pressure pulse long run", &final_air);
+        assert!(
+            air_norm(&final_air) < initial_norm * 0.01,
+            "open pressure pulse did not dissipate sufficiently: initial {initial_norm}, final {}",
+            air_norm(&final_air),
+        );
+    }
+
+    fn custom_walls_block_air_and_preserve_tangential_flow(context: &GpuContext) {
+        const WIDTH: u32 = 28;
+        const HEIGHT: u32 = 20;
+        const SEED: u32 = 0x7000_0002;
+        let mut cells = vec![Cell::default(); (WIDTH * HEIGHT) as usize];
+        for y in 0..HEIGHT {
+            cells[(y * WIDTH + 12) as usize] = Cell::with_material(MaterialId::Wall);
+        }
+        let (mut gpu, mut reference) = custom_world(context, WIDTH, HEIGHT, SEED, &cells);
+        let mut initial_air = vec![AirCell::default(); reference.air_cells().len()];
+        let left = (2 * reference.air_width() + 2) as usize;
+        let right = (2 * reference.air_width() + 4) as usize;
+        initial_air[left] = AirCell {
+            pressure: 8.0,
+            velocity_x: 2.0,
+            velocity_y: 2.0,
+            ambient_temperature: 400.0,
+        };
+        install_air(&gpu, &mut reference, &initial_air);
+
+        step_custom(
+            &mut gpu,
+            &mut reference,
+            0,
+            SEED,
+            "sealed wall and tangential channel",
+        );
+        let after_one = gpu.readback_air_for_test().expect("wall one-tick air");
+        assert!(
+            after_one[left].velocity_x.abs() < 0.1,
+            "the wall did not suppress normal flow: {:?}",
+            after_one[left],
+        );
+        assert!(
+            after_one[left].velocity_y.abs() > 0.5
+                && after_one[left].velocity_y.abs() > after_one[left].velocity_x.abs(),
+            "a wall-normal constraint incorrectly removed tangential flow: {:?}",
+            after_one[left],
+        );
+        assert_air_bits_match(
+            "sealed wall first tick",
+            &after_one[right..=right],
+            &[AirCell::default()],
+        );
+        for tick in 1..64 {
+            step_custom(&mut gpu, &mut reference, tick, SEED, "sealed wall long run");
+        }
+        let final_air = gpu.readback_air_for_test().expect("wall final air");
+        assert_air_bits_match(
+            "sealed wall final tick",
+            &final_air[right..=right],
+            &[AirCell::default()],
+        );
+    }
+
+    fn custom_fan_and_fire_drive_air(context: &GpuContext) {
+        const WIDTH: u32 = 12;
+        const HEIGHT: u32 = 12;
+        // For the relevant tick-0/tick-1 partitions this seed rejects generic
+        // Steam spreading (bytes 237/239/253) while accepting rightward wind
+        // advection (byte 0).
+        const SEED: u32 = 0x161e;
+        let fan = Cell {
+            aux: sand_shared::encode_fan_aux(4.0, 0.0),
+            ..Cell::with_material(MaterialId::Wall)
+        };
+        let mut cells = vec![fan; (WIDTH * HEIGHT) as usize];
+        let gas_index = (4 * WIDTH + 4) as usize;
+        let destination = gas_index + 1;
+        cells[gas_index] = matter_payload_cell(MaterialId::Steam, 0x701);
+        // A lifetime-one Smoke barrier prevents generic lateral spreading in
+        // the spin-up tick, then burns out to create the wind destination.
+        cells[destination] = custom_cell(MaterialId::Smoke, 200.0, 1, false, 0x702);
+        let (mut gpu, mut reference) = custom_world(context, WIDTH, HEIGHT, SEED, &cells);
+        let before_wind = step_custom(&mut gpu, &mut reference, 0, SEED, "fan spin-up");
+        assert_eq!(before_wind[gas_index].material(), Some(MaterialId::Steam));
+        assert_eq!(before_wind[destination].material(), Some(MaterialId::Empty));
+        let center = (reference.air_width() + 1) as usize;
+        let first_air = gpu.readback_air_for_test().unwrap()[center];
+        let first_velocity = first_air.velocity_x;
+        assert!(first_velocity > 0.5, "fan did not create rightward flow");
+        let moved = step_custom(
+            &mut gpu,
+            &mut reference,
+            1,
+            SEED,
+            "fan-biased Steam advection",
+        );
+        let second_velocity = gpu.readback_air_for_test().unwrap()[center].velocity_x;
+        assert!(
+            second_velocity > first_velocity && second_velocity < sand_shared::FAN_TARGET_MAX,
+            "bounded fan relaxation did not approach its target: {first_velocity} -> {second_velocity}",
+        );
+        assert_eq!(moved[gas_index].material(), Some(MaterialId::Empty));
+        assert_eq!(moved[destination].material(), Some(MaterialId::Steam));
+        assert_eq!(moved[destination].aux, 0xa600_0701);
+
+        const PLUME_WIDTH: u32 = 20;
+        const PLUME_HEIGHT: u32 = 20;
+        let mut plume_cells = vec![Cell::default(); (PLUME_WIDTH * PLUME_HEIGHT) as usize];
+        for y in 8..12 {
+            for x in 8..12 {
+                plume_cells[(y * PLUME_WIDTH + x) as usize] =
+                    Cell::with_material(MaterialId::Spark);
+            }
+        }
+        plume_cells[(9 * PLUME_WIDTH + 9) as usize] =
+            custom_cell(MaterialId::Fire, 780.0, 40, false, 0x703);
+        let (mut plume_gpu, mut plume_reference) =
+            custom_world(context, PLUME_WIDTH, PLUME_HEIGHT, SEED, &plume_cells);
+        step_custom(
+            &mut plume_gpu,
+            &mut plume_reference,
+            0,
+            SEED,
+            "Fire-driven plume",
+        );
+        let plume_center = (2 * plume_reference.air_width() + 2) as usize;
+        let plume_air = plume_gpu.readback_air_for_test().unwrap()[plume_center];
+        assert!(
+            plume_air.ambient_temperature > 0.0,
+            "Fire did not heat ambient air: {plume_air:?}",
+        );
+        assert!(
+            plume_air.velocity_y < 0.0,
+            "hot ambient air did not accelerate upward: {plume_air:?}",
+        );
+
+        let mut cold_cells = vec![Cell::default(); (PLUME_WIDTH * PLUME_HEIGHT) as usize];
+        for y in 8..12 {
+            for x in 8..12 {
+                cold_cells[(y * PLUME_WIDTH + x) as usize] = Cell::with_material(MaterialId::Spark);
+            }
+        }
+        cold_cells[(9 * PLUME_WIDTH + 9) as usize] =
+            custom_cell(MaterialId::Metal, -200.0, 0, false, 0x706);
+        let (mut cold_gpu, mut cold_reference) =
+            custom_world(context, PLUME_WIDTH, PLUME_HEIGHT, SEED, &cold_cells);
+        step_custom(
+            &mut cold_gpu,
+            &mut cold_reference,
+            0,
+            SEED,
+            "cold-patch downdraft",
+        );
+        let cold_center = (2 * cold_reference.air_width() + 2) as usize;
+        let cold_air = cold_gpu.readback_air_for_test().unwrap()[cold_center];
+        assert!(
+            cold_air.ambient_temperature < 0.0,
+            "cold Metal did not cool ambient air: {cold_air:?}",
+        );
+        assert!(
+            cold_air.velocity_y > 0.0,
+            "cold ambient air did not accelerate downward: {cold_air:?}",
+        );
+    }
+
+    fn custom_oil_ignition_impulse_is_exact_and_one_shot(context: &GpuContext) {
+        const WIDTH: u32 = 20;
+        const HEIGHT: u32 = 20;
+        const SEED: u32 = 0x7000_0003;
+        let target = (9 * WIDTH + 9) as usize;
+        let center_air = 2 * 5 + 2;
+
+        let build = |cell: Cell, ambient_temperature: f32| {
+            let mut cells = vec![Cell::default(); (WIDTH * HEIGHT) as usize];
+            for y in 8..12 {
+                for x in 8..12 {
+                    cells[(y * WIDTH + x) as usize] = Cell::with_material(MaterialId::Spark);
+                }
+            }
+            cells[target] = cell;
+            let (gpu, mut reference) = custom_world(context, WIDTH, HEIGHT, SEED, &cells);
+            let mut air = vec![AirCell::default(); reference.air_cells().len()];
+            air[center_air].ambient_temperature = ambient_temperature;
+            install_air(&gpu, &mut reference, &air);
+            (gpu, reference)
+        };
+
+        let (mut oil_gpu, mut oil_reference) =
+            build(custom_cell(MaterialId::Oil, 180.0, 0, false, 0x730), 180.0);
+        let oil_after = step_custom(
+            &mut oil_gpu,
+            &mut oil_reference,
+            0,
+            SEED,
+            "one-shot Oil ignition impulse",
+        );
+        assert_eq!(oil_after[target].material(), Some(MaterialId::Fire));
+        assert_eq!(oil_after[target].flags_lifetime & 0xffff, 80);
+        let oil_air = oil_gpu.readback_air_for_test().unwrap();
+        let split_and_diffuse = (255.0_f32 / 256.0) * (1.0 - 4.0 / 32.0);
+        let expected_oil_pressure = (0.5 + 1.0 / 1024.0) * split_and_diffuse;
+        assert!(
+            (oil_air[center_air].pressure - expected_oil_pressure).abs() <= 1.0e-6,
+            "Oil impulse pressure {} did not match analytic {expected_oil_pressure}",
+            oil_air[center_air].pressure,
+        );
+
+        let (mut life_81_gpu, mut life_81_reference) = build(
+            custom_cell(MaterialId::Fire, 780.0, 81, false, 0x731),
+            780.0,
+        );
+        let life_81_after = step_custom(
+            &mut life_81_gpu,
+            &mut life_81_reference,
+            0,
+            SEED,
+            "non-Oil Fire lifetime-81 control",
+        );
+        assert_eq!(life_81_after[target].material(), Some(MaterialId::Fire));
+        assert_eq!(life_81_after[target].flags_lifetime & 0xffff, 80);
+        let control_pressure = life_81_gpu.readback_air_for_test().unwrap()[center_air].pressure;
+        let expected_control_pressure = (1.0 / 1024.0) * split_and_diffuse;
+        assert!(
+            (control_pressure - expected_control_pressure).abs() <= 1.0e-6,
+            "lifetime-81 control pressure {control_pressure} did not match {expected_control_pressure}",
+        );
+        assert!(
+            (oil_air[center_air].pressure - control_pressure - 0.5 * split_and_diffuse).abs()
+                <= 1.0e-6,
+            "Oil contributed more or less than one exact half-unit source impulse",
+        );
+
+        let boundary_snapshot = oil_gpu.snapshot().expect("post-ignition snapshot");
+        let first_pressure = boundary_snapshot.air_cells()[center_air].pressure;
+        let expected_cells = step_custom(
+            &mut oil_gpu,
+            &mut oil_reference,
+            1,
+            SEED,
+            "post-ignition ordinary source",
+        );
+        let expected_air = oil_gpu.readback_air_for_test().unwrap();
+        assert!(
+            expected_air[center_air].pressure < first_pressure,
+            "the half-unit Oil impulse replayed after the stable Cell became Fire",
+        );
+
+        oil_gpu
+            .restore_snapshot(&boundary_snapshot)
+            .expect("restore post-ignition snapshot");
+        let mut replay_reference = reference_world_with_air(
+            WIDTH,
+            HEIGHT,
+            boundary_snapshot.cells(),
+            boundary_snapshot.air_cells(),
+        );
+        let replay_cells = step_custom(
+            &mut oil_gpu,
+            &mut replay_reference,
+            boundary_snapshot.tick(),
+            SEED,
+            "post-ignition snapshot-boundary replay",
+        );
+        assert_eq!(replay_cells, expected_cells);
+        assert_air_bits_match(
+            "post-ignition snapshot-boundary air replay",
+            &oil_gpu.readback_air_for_test().unwrap(),
+            &expected_air,
+        );
+    }
+
+    fn custom_pressure_shift_thresholds_are_exact(context: &GpuContext) {
+        const WIDTH: u32 = 12;
+        const HEIGHT: u32 = 12;
+        const SEED: u32 = 0x7000_0004;
+        for (pressure, boiling, condensation) in
+            [(-32.0, 16.0, 14.0), (0.0, 80.0, 78.0), (32.0, 144.0, 142.0)]
+        {
+            for (material, temperature, expected) in [
+                (MaterialId::Water, boiling, MaterialId::Steam),
+                (MaterialId::Steam, condensation, MaterialId::Water),
+            ] {
+                let mut cells =
+                    vec![Cell::with_material(MaterialId::Spark); (WIDTH * HEIGHT) as usize];
+                let target = (5 * WIDTH + 5) as usize;
+                cells[target] = custom_cell(material, temperature, 12, false, 0x704);
+                let (mut gpu, mut reference) = custom_world(context, WIDTH, HEIGHT, SEED, &cells);
+                let mut air = vec![AirCell::default(); reference.air_cells().len()];
+                air[(reference.air_width() + 1) as usize] = AirCell {
+                    pressure,
+                    ambient_temperature: temperature,
+                    ..AirCell::default()
+                };
+                install_air(&gpu, &mut reference, &air);
+                let result = step_custom(
+                    &mut gpu,
+                    &mut reference,
+                    0,
+                    SEED,
+                    "pressure-shifted Water/Steam threshold",
+                );
+                assert_eq!(
+                    result[target].material(),
+                    Some(expected),
+                    "{material:?} at pressure {pressure} and temperature {temperature} did not become {expected:?}",
+                );
+            }
+        }
+    }
+
+    fn custom_odd_partial_and_tiny_air_grids_match_reference(context: &GpuContext) {
+        const SEED: u32 = 0x7000_0005;
+        for (width, height) in [(1, 1), (3, 5), (5, 5), (13, 10)] {
+            let cells = vec![Cell::default(); (width * height) as usize];
+            let (mut gpu, mut reference) = custom_world(context, width, height, SEED, &cells);
+            assert_eq!(gpu.air_dimensions().width, reference.air_width());
+            assert_eq!(gpu.air_dimensions().height, reference.air_height());
+            let mut air = vec![AirCell::default(); reference.air_cells().len()];
+            for (index, cell) in air.iter_mut().enumerate() {
+                let sign = if index & 1 == 0 { 1.0 } else { -1.0 };
+                *cell = AirCell {
+                    pressure: 2.0 * sign,
+                    velocity_x: 0.5 * sign,
+                    velocity_y: -0.25 * sign,
+                    ambient_temperature: 20.0 * sign,
+                };
+            }
+            install_air(&gpu, &mut reference, &air);
+            for tick in 0..8 {
+                step_custom(
+                    &mut gpu,
+                    &mut reference,
+                    tick,
+                    SEED,
+                    "odd/tiny/partial coarse grid",
+                );
+            }
+            let result = gpu.readback_air_for_test().unwrap();
+            assert_air_is_finite_and_bounded("odd/tiny/partial coarse grid", &result);
+            if reference.air_width() < 3 || reference.air_height() < 3 {
+                assert_air_bits_match(
+                    "coarse grid without an interior",
+                    &result,
+                    &vec![AirCell::default(); result.len()],
+                );
+            }
+        }
+    }
+
+    fn custom_mid_convection_snapshot_replays_cells_and_air(context: &GpuContext) {
+        const WIDTH: u32 = 20;
+        const HEIGHT: u32 = 20;
+        const SEED: u32 = 0x7000_0006;
+        let mut cells = vec![Cell::default(); (WIDTH * HEIGHT) as usize];
+        for y in 8..12 {
+            for x in 8..12 {
+                cells[(y * WIDTH + x) as usize] = Cell::with_material(MaterialId::Spark);
+            }
+        }
+        cells[(9 * WIDTH + 9) as usize] = custom_cell(MaterialId::Fire, 780.0, 80, false, 0x705);
+        cells[(10 * WIDTH + 10) as usize] = Cell {
+            aux: sand_shared::encode_fan_aux(2.0, -0.5),
+            ..Cell::with_material(MaterialId::Wall)
+        };
+        let (mut gpu, mut reference) = custom_world(context, WIDTH, HEIGHT, SEED, &cells);
+        let mut air = vec![AirCell::default(); reference.air_cells().len()];
+        air[(2 * reference.air_width() + 2) as usize] = AirCell {
+            pressure: 2.0,
+            velocity_x: 0.5,
+            velocity_y: -0.25,
+            ambient_temperature: 80.0,
+        };
+        install_air(&gpu, &mut reference, &air);
+        for tick in 0..8 {
+            step_custom(
+                &mut gpu,
+                &mut reference,
+                tick,
+                SEED,
+                "mid-convection prefix",
+            );
+        }
+        let snapshot = gpu.snapshot().expect("mid-convection snapshot");
+        assert_eq!(snapshot.tick(), 8);
+        assert!(air_norm(snapshot.air_cells()) > 0.0);
+
+        let mut first_run = Vec::new();
+        for tick in 8..24 {
+            let cells = step_custom(
+                &mut gpu,
+                &mut reference,
+                tick,
+                SEED,
+                "mid-convection first run",
+            );
+            let air = gpu.readback_air_for_test().unwrap();
+            first_run.push((cells, air));
+        }
+
+        gpu.restore_snapshot(&snapshot)
+            .expect("restore mid-convection snapshot");
+        assert_eq!(gpu.tick_count(), snapshot.tick());
+        assert_air_bits_match(
+            "mid-convection restored canonical air",
+            &gpu.readback_air_for_test().unwrap(),
+            snapshot.air_cells(),
+        );
+        let mut replay_reference =
+            reference_world_with_air(WIDTH, HEIGHT, snapshot.cells(), snapshot.air_cells());
+        for (offset, (expected_cells, expected_air)) in first_run.iter().enumerate() {
+            let tick = snapshot.tick() + offset as u32;
+            let replay_cells = step_custom(
+                &mut gpu,
+                &mut replay_reference,
+                tick,
+                SEED,
+                "mid-convection replay",
+            );
+            assert_eq!(
+                &replay_cells, expected_cells,
+                "cell replay diverged at tick {tick}",
+            );
+            assert_air_bits_match(
+                &format!("air replay tick {tick}"),
+                &gpu.readback_air_for_test().unwrap(),
+                expected_air,
+            );
+        }
+    }
+
+    fn custom_air_does_not_reintroduce_liquid_transposition(context: &GpuContext) {
+        const SEED: u32 = 0x7000_0007;
+        let wall = matter_payload_cell(MaterialId::Wall, 0x710);
+        for (name, upper, lower, velocity_y) in [
+            (
+                "windy inverted liquid shaft",
+                matter_payload_cell(MaterialId::Water, 0x711),
+                matter_payload_cell(MaterialId::Oil, 0x712),
+                4.0,
+            ),
+            (
+                "windy stable liquid shaft",
+                matter_payload_cell(MaterialId::Oil, 0x713),
+                matter_payload_cell(MaterialId::Water, 0x714),
+                -4.0,
+            ),
+        ] {
+            let mut cells = vec![wall; 9];
+            cells[0] = upper;
+            cells[3] = lower;
+            let (mut gpu, mut reference) = custom_world(context, 3, 3, SEED, &cells);
+            install_air(
+                &gpu,
+                &mut reference,
+                &[AirCell {
+                    velocity_x: 4.0,
+                    velocity_y,
+                    ..AirCell::default()
+                }],
+            );
+            let result = step_custom(&mut gpu, &mut reference, 0, SEED, name);
+            assert_eq!(
+                result, cells,
+                "air must not directly exchange two Liquids in a sealed shaft",
+            );
+        }
+    }
+
+    fn custom_restore_failure_boundaries_are_transactional(context: &GpuContext) {
+        const WIDTH: u32 = 12;
+        const HEIGHT: u32 = 12;
+        const SEED: u32 = 0x7000_0009;
+        let build_current = || {
+            let mut simulation = GpuSimulation::new(
+                context,
+                SimulationConfig {
+                    width: WIDTH,
+                    height: HEIGHT,
+                    seed: SEED,
+                },
+            )
+            .expect("restore-failure simulation");
+            let mut cells = vec![Cell::with_material(MaterialId::Spark); (WIDTH * HEIGHT) as usize];
+            cells[(5 * WIDTH + 5) as usize] =
+                custom_cell(MaterialId::Fire, 780.0, 40, false, 0x720);
+            simulation
+                .overwrite_cells_for_test(&cells)
+                .expect("restore-failure cell fixture");
+            let mut air = vec![AirCell::default(); 9];
+            air[4] = AirCell {
+                pressure: 2.0,
+                velocity_x: 0.5,
+                velocity_y: -0.25,
+                ambient_temperature: 80.0,
+            };
+            simulation
+                .overwrite_air_for_test(&air)
+                .expect("restore-failure air fixture");
+            simulation
+                .step(&EditBatch::default())
+                .expect("restore-failure fixture tick");
+            simulation
+        };
+        let candidate = Snapshot::new_with_air(
+            WIDTH,
+            HEIGHT,
+            0xdead_beef,
+            99,
+            vec![Cell::default(); (WIDTH * HEIGHT) as usize],
+            vec![AirCell::default(); 9],
+        )
+        .expect("restore-failure candidate snapshot");
+
+        let mut pre_submission = build_current();
+        let before = pre_submission.snapshot().expect("pre-failure snapshot");
+        let before_counters = pre_submission.debug_counters().unwrap();
+        let before_diagnostics = pre_submission.thermal_diagnostics().unwrap();
+        let before_tick = pre_submission.tick_count();
+        pre_submission.inject_restore_failure_for_test(RestoreFailureInjection::BeforeSubmission);
+        assert!(matches!(
+            pre_submission.restore_snapshot(&candidate),
+            Err(SimulationError::Execute(_))
+        ));
+        assert_eq!(pre_submission.tick_count(), before_tick);
+        assert_eq!(pre_submission.snapshot().unwrap(), before);
+        assert_eq!(pre_submission.debug_counters().unwrap(), before_counters);
+        assert_eq!(
+            pre_submission.thermal_diagnostics().unwrap(),
+            before_diagnostics,
+        );
+        assert!(
+            !pre_submission
+                .render_source()
+                .poisoned
+                .load(std::sync::atomic::Ordering::Acquire),
+            "a pre-submission failure must leave the simulation usable",
+        );
+
+        let mut post_submission = build_current();
+        let old_tick = post_submission.tick_count();
+        post_submission.inject_restore_failure_for_test(RestoreFailureInjection::AfterSubmission);
+        assert!(matches!(
+            post_submission.restore_snapshot(&candidate),
+            Err(SimulationError::Execute(_))
+        ));
+        assert_eq!(
+            post_submission.tick_count(),
+            old_tick,
+            "a submitted restore failure must not publish the candidate tick",
+        );
+        assert!(
+            post_submission
+                .render_source()
+                .poisoned
+                .load(std::sync::atomic::Ordering::Acquire),
+            "rendering must observe the shared poisoned state",
+        );
+        assert!(matches!(
+            post_submission.snapshot(),
+            Err(SimulationError::Poisoned)
+        ));
+        assert!(matches!(
+            post_submission.inspect_state(0),
+            Err(SimulationError::Poisoned)
+        ));
+        assert!(matches!(
+            post_submission.step(&EditBatch::default()),
+            Err(SimulationError::Poisoned)
+        ));
+        assert!(matches!(
+            post_submission.apply_edits(&EditBatch::default()),
+            Err(SimulationError::Poisoned)
+        ));
+        assert!(matches!(
+            post_submission.debug_counters(),
+            Err(SimulationError::Poisoned)
+        ));
+        assert!(matches!(
+            post_submission.thermal_diagnostics(),
+            Err(SimulationError::Poisoned)
+        ));
+    }
+
+    fn custom_worst_air_mode_is_bounded_for_2048_ticks(context: &GpuContext) {
+        const WIDTH: u32 = 20;
+        const HEIGHT: u32 = 20;
+        const SEED: u32 = 0x7000_0008;
+        let cells = vec![Cell::default(); (WIDTH * HEIGHT) as usize];
+        let (mut gpu, mut reference) = custom_world(context, WIDTH, HEIGHT, SEED, &cells);
+        let mut air = vec![AirCell::default(); reference.air_cells().len()];
+        for y in 1..reference.air_height() - 1 {
+            for x in 1..reference.air_width() - 1 {
+                let sign = if (x + y) & 1 == 0 { 1.0 } else { -1.0 };
+                air[(y * reference.air_width() + x) as usize] = AirCell {
+                    pressure: 16.0 * sign,
+                    velocity_x: 2.0 * sign,
+                    velocity_y: -2.0 * sign,
+                    ambient_temperature: 100.0 * sign,
+                };
+            }
+        }
+        let initial_norm = air_norm(&air);
+        install_air(&gpu, &mut reference, &air);
+        for tick in 0..2_048 {
+            gpu.step(&EditBatch::default())
+                .expect("worst-mode GPU tick");
+            reference.tick_phase_seven(tick, SEED);
+            if tick < 8 || tick % 256 == 255 || tick == 2_047 {
+                assert_gpu_state_matches_reference(
+                    &format!("worst air mode tick {tick}"),
+                    &gpu,
+                    &reference,
+                );
+                assert_air_is_finite_and_bounded(
+                    "worst air mode",
+                    &gpu.readback_air_for_test().unwrap(),
+                );
+            }
+        }
+        let final_air = gpu.readback_air_for_test().unwrap();
+        assert!(
+            air_norm(&final_air) < initial_norm,
+            "worst air mode failed to decay: initial {initial_norm}, final {}",
+            air_norm(&final_air),
+        );
     }
 
     fn custom_liquid_circulation_and_blocking_are_exact(context: &GpuContext) {
@@ -1492,29 +2949,31 @@ mod tests {
     }
 
     fn custom_weighted_energy_is_bounded(context: &GpuContext) {
+        const WIDTH: u32 = 12;
+        const HEIGHT: u32 = 12;
         const SEED: u32 = 0x6000_0008;
         const CAPACITY: f64 = 2.0;
-        let cells = [
-            custom_cell(MaterialId::Lava, 1_000.0, 0, false, 1),
-            custom_cell(MaterialId::Lava, 1_200.0, 0, false, 2),
-        ];
-        let energy_before =
-            CAPACITY * f64::from(cells[0].temperature) + CAPACITY * f64::from(cells[1].temperature);
-        let absolute_before = CAPACITY * f64::from(cells[0].temperature.abs())
-            + CAPACITY * f64::from(cells[1].temperature.abs());
-        let (mut gpu, mut reference) = custom_world(context, 2, 1, SEED, &cells);
+        let mut cells = vec![Cell::with_material(MaterialId::Spark); (WIDTH * HEIGHT) as usize];
+        let first = (4 * WIDTH + 4) as usize;
+        let second = first + 1;
+        cells[first] = custom_cell(MaterialId::Lava, 1_000.0, 0, false, 1);
+        cells[second] = custom_cell(MaterialId::Lava, 1_200.0, 0, false, 2);
+        let energy_before = CAPACITY * f64::from(cells[first].temperature)
+            + CAPACITY * f64::from(cells[second].temperature);
+        let absolute_before = CAPACITY * f64::from(cells[first].temperature.abs())
+            + CAPACITY * f64::from(cells[second].temperature.abs());
+        let (mut gpu, mut reference) = custom_world(context, WIDTH, HEIGHT, SEED, &cells);
+        let mut air = vec![AirCell::default(); reference.air_cells().len()];
+        air[(reference.air_width() + 1) as usize].ambient_temperature = 1_100.0;
+        install_air(&gpu, &mut reference, &air);
         let result = step_custom(&mut gpu, &mut reference, 0, SEED, "weighted thermal energy");
-        // This checked two-cell row has exactly one H0 pair and no other valid
-        // heat edge. Both cells remain Lava, so lifecycle applies neither a
-        // phase transition nor the room bath and the pair bound is observable
-        // directly after the complete GPU tick.
-        assert!(
-            result
-                .iter()
-                .all(|cell| cell.material() == Some(MaterialId::Lava))
-        );
-        let energy_after = CAPACITY * f64::from(result[0].temperature)
-            + CAPACITY * f64::from(result[1].temperature);
+        // The two equal-capacity Lava cells are isolated by inert Spark. Their
+        // ambient starts at their weighted mean, so pair conduction plus the
+        // bidirectional air exchange has zero aggregate transfer.
+        assert_eq!(result[first].material(), Some(MaterialId::Lava));
+        assert_eq!(result[second].material(), Some(MaterialId::Lava));
+        let energy_after = CAPACITY * f64::from(result[first].temperature)
+            + CAPACITY * f64::from(result[second].temperature);
         let bound = 16.0 * f64::from(f32::EPSILON) * absolute_before.max(1.0);
         assert!(
             (energy_after - energy_before).abs() <= bound,
@@ -1524,51 +2983,38 @@ mod tests {
     }
 
     fn custom_inclusive_transitions_match_reference(context: &GpuContext) {
-        const WIDTH: u32 = 1;
-        const HEIGHT: u32 = 11;
+        const WIDTH: u32 = 12;
+        const HEIGHT: u32 = 12;
         const SEED: u32 = 0x6000_0002;
-        let mut cells = vec![Cell::default(); HEIGHT as usize];
         let cases = [
-            (0, MaterialId::Water, -20.0, MaterialId::Ice),
-            (2, MaterialId::Ice, -18.0, MaterialId::Water),
-            (4, MaterialId::Water, 80.0, MaterialId::Steam),
-            (6, MaterialId::Steam, 78.0, MaterialId::Water),
-            (8, MaterialId::Stone, 1_080.0, MaterialId::Lava),
-            (10, MaterialId::Lava, 880.0, MaterialId::Stone),
+            (MaterialId::Water, -20.0, MaterialId::Ice),
+            (MaterialId::Ice, -18.0, MaterialId::Water),
+            (MaterialId::Water, 80.0, MaterialId::Steam),
+            (MaterialId::Steam, 78.0, MaterialId::Water),
+            (MaterialId::Stone, 1_080.0, MaterialId::Lava),
+            (MaterialId::Lava, 880.0, MaterialId::Stone),
         ];
-        for &(index, material, temperature, _) in &cases {
-            cells[index] = custom_cell(material, temperature, 0, false, index as u32);
-        }
-        let (mut gpu, mut reference) = custom_world(context, WIDTH, HEIGHT, SEED, &cells);
-        let result = step_custom(
-            &mut gpu,
-            &mut reference,
-            0,
-            SEED,
-            "inclusive phase thresholds",
-        );
-        for &(index, _, _, expected) in &cases {
+        for (case_index, &(material, temperature, expected)) in cases.iter().enumerate() {
+            let mut cells = vec![Cell::with_material(MaterialId::Spark); (WIDTH * HEIGHT) as usize];
+            let target = (5 * WIDTH + 5) as usize;
+            cells[target] = custom_cell(material, temperature, 0, false, case_index as u32);
+            let (mut gpu, mut reference) = custom_world(context, WIDTH, HEIGHT, SEED, &cells);
+            let mut air = vec![AirCell::default(); reference.air_cells().len()];
+            air[(reference.air_width() + 1) as usize].ambient_temperature = temperature;
+            install_air(&gpu, &mut reference, &air);
+            let result = step_custom(
+                &mut gpu,
+                &mut reference,
+                0,
+                SEED,
+                "inclusive phase thresholds",
+            );
             assert_eq!(
-                result[index].material(),
+                result[target].material(),
                 Some(expected),
-                "inclusive transition failed at fixture index {index}"
+                "inclusive transition failed for {material:?} at {temperature}",
             );
         }
-        let water_family = result
-            .iter()
-            .filter(|cell| {
-                matches!(
-                    cell.material(),
-                    Some(MaterialId::Water | MaterialId::Ice | MaterialId::Steam)
-                )
-            })
-            .count();
-        let stone_family = result
-            .iter()
-            .filter(|cell| matches!(cell.material(), Some(MaterialId::Stone | MaterialId::Lava)))
-            .count();
-        assert_eq!(water_family, 4);
-        assert_eq!(stone_family, 2);
     }
 
     fn custom_odd_and_tiny_payloads_match_reference(context: &GpuContext) {
@@ -1647,6 +3093,14 @@ mod tests {
 
         let tiny = [custom_cell(MaterialId::Water, -20.0, 0, false, 0x321)];
         let (mut gpu, mut reference) = custom_world(context, 1, 1, SEED, &tiny);
+        install_air(
+            &gpu,
+            &mut reference,
+            &[AirCell {
+                ambient_temperature: -20.0,
+                ..AirCell::default()
+            }],
+        );
         let result = step_custom(&mut gpu, &mut reference, 0, SEED, "tiny threshold world");
         assert_eq!(result[0].material(), Some(MaterialId::Ice));
         assert_eq!(result[0].aux, tiny[0].aux);
@@ -1739,11 +3193,17 @@ mod tests {
         gpu.restore_snapshot(&snapshot)
             .expect("restore mid-burn snapshot");
         assert_eq!(gpu.tick_count(), 2);
+        assert_air_bits_match(
+            "mid-burn restored air",
+            &gpu.readback_air_for_test().expect("mid-burn restored air"),
+            snapshot.air_cells(),
+        );
         assert_eq!(
             gpu.thermal_diagnostics().unwrap(),
             ThermalDiagnostics::default()
         );
-        let mut replay_reference = reference_world(WIDTH, HEIGHT, snapshot.cells());
+        let mut replay_reference =
+            reference_world_with_air(WIDTH, HEIGHT, snapshot.cells(), snapshot.air_cells());
         for (offset, expected) in first_run.iter().enumerate() {
             let tick = snapshot.tick() + offset as u32;
             let replay = step_custom(
@@ -1770,6 +3230,24 @@ mod tests {
         cells[6] = custom_cell(MaterialId::Fire, 619.0, 10, false, 4);
         cells[8] = custom_cell(MaterialId::Smoke, 200.0, 1, false, 5);
         let (mut gpu, mut reference) = custom_world(context, WIDTH, 1, SEED, &cells);
+        install_air(
+            &gpu,
+            &mut reference,
+            &[
+                AirCell {
+                    ambient_temperature: 80.0,
+                    ..AirCell::default()
+                },
+                AirCell {
+                    ambient_temperature: 180.0,
+                    ..AirCell::default()
+                },
+                AirCell {
+                    ambient_temperature: 200.0,
+                    ..AirCell::default()
+                },
+            ],
+        );
         let result = step_custom(&mut gpu, &mut reference, 0, SEED, "exact event diagnostics");
         let expected = ThermalDiagnostics {
             repaired_or_clamped: 1,
@@ -1837,6 +3315,32 @@ mod tests {
         reference
     }
 
+    fn install_air(gpu: &GpuSimulation, reference: &mut World, air: &[AirCell]) {
+        assert_eq!(
+            air.len(),
+            (reference.air_width() * reference.air_height()) as usize
+        );
+        gpu.overwrite_air_for_test(air)
+            .expect("custom GPU air upload");
+        for y in 0..reference.air_height() {
+            for x in 0..reference.air_width() {
+                let index = (y * reference.air_width() + x) as usize;
+                assert!(reference.set_air(x, y, air[index]));
+            }
+        }
+    }
+
+    fn reference_world_with_air(width: u32, height: u32, cells: &[Cell], air: &[AirCell]) -> World {
+        let mut reference = reference_world(width, height, cells);
+        assert_eq!(air.len(), reference.air_cells().len());
+        for y in 0..reference.air_height() {
+            for x in 0..reference.air_width() {
+                assert!(reference.set_air(x, y, air[(y * reference.air_width() + x) as usize],));
+            }
+        }
+        reference
+    }
+
     fn step_custom(
         gpu: &mut GpuSimulation,
         reference: &mut World,
@@ -1846,9 +3350,17 @@ mod tests {
     ) -> Vec<Cell> {
         assert_eq!(gpu.tick_count(), tick, "unexpected GPU tick for {name}");
         gpu.step(&EditBatch::default()).expect("custom GPU tick");
-        reference.tick(tick, seed);
+        reference.tick_phase_seven(tick, seed);
         let cells = gpu.readback_for_test().expect("custom GPU readback");
         assert_cells_match(&format!("{name} tick {tick}"), &cells, reference.cells());
+        let air = gpu
+            .readback_air_for_test()
+            .expect("custom GPU canonical-air readback");
+        assert_air_matches(
+            &format!("{name} air tick {tick}"),
+            &air,
+            reference.air_cells(),
+        );
         cells
     }
 
@@ -2043,9 +3555,16 @@ mod tests {
         simulation
             .step(&EditBatch::default())
             .expect("payload tick");
-        oracle.tick(0, config.seed);
+        oracle.tick_phase_seven(0, config.seed);
         let gpu = simulation.readback_for_test().expect("payload readback");
         assert_cells_match("opaque payload", &gpu, oracle.cells());
+        assert_air_matches(
+            "opaque payload air",
+            &simulation
+                .readback_air_for_test()
+                .expect("payload air readback"),
+            oracle.air_cells(),
+        );
         let mut before: Vec<_> = cells.iter().map(opaque_cell_bits).collect();
         let mut after: Vec<_> = gpu.iter().map(opaque_cell_bits).collect();
         before.sort_unstable();
@@ -2117,6 +3636,7 @@ mod tests {
 
         let snapshot = simulation.snapshot().expect("snapshot");
         assert_eq!(snapshot.tick(), 0);
+        assert_eq!(snapshot.air_cells(), &[AirCell::default()]);
         simulation
             .step(&EditBatch::default())
             .expect("mutate after save");
@@ -2124,6 +3644,11 @@ mod tests {
         simulation.restore_snapshot(&snapshot).expect("restore");
         assert_eq!(simulation.tick_count(), 0);
         assert_eq!(simulation.readback_for_test().unwrap(), snapshot.cells());
+        assert_air_bits_match(
+            "paused restore air",
+            &simulation.readback_air_for_test().unwrap(),
+            snapshot.air_cells(),
+        );
         assert_eq!(simulation.inspect_cell(1).unwrap(), Some(inspected));
         assert_eq!(simulation.inspect_cell(2).unwrap(), Some(painted_fire));
         assert_eq!(
@@ -2135,6 +3660,11 @@ mod tests {
         let restored = GpuSimulation::from_snapshot(&context, &snapshot).expect("new restore");
         assert_eq!(restored.tick_count(), snapshot.tick());
         assert_eq!(restored.readback_for_test().unwrap(), snapshot.cells());
+        assert_air_bits_match(
+            "new snapshot restore air",
+            &restored.readback_air_for_test().unwrap(),
+            snapshot.air_cells(),
+        );
         assert_eq!(
             restored.thermal_diagnostics().unwrap(),
             ThermalDiagnostics::default()
@@ -2467,6 +3997,85 @@ mod tests {
                 difference
             );
         }
+    }
+
+    fn assert_air_matches(name: &str, gpu: &[AirCell], reference: &[AirCell]) {
+        assert_eq!(gpu.len(), reference.len(), "air count mismatch: {name}");
+        for (index, (gpu, reference)) in gpu.iter().zip(reference).enumerate() {
+            for (component, gpu, reference, tolerance) in [
+                ("pressure", gpu.pressure, reference.pressure, 1.0e-4_f32),
+                ("velocity_x", gpu.velocity_x, reference.velocity_x, 1.0e-4),
+                ("velocity_y", gpu.velocity_y, reference.velocity_y, 1.0e-4),
+                (
+                    "ambient_temperature",
+                    gpu.ambient_temperature,
+                    reference.ambient_temperature,
+                    1.0e-3,
+                ),
+            ] {
+                let difference = (gpu - reference).abs();
+                assert!(
+                    gpu.is_finite() && reference.is_finite() && difference <= tolerance,
+                    "{component} mismatch for {name} at {index}: GPU {gpu}, reference {reference}, difference {difference}, tolerance {tolerance}",
+                );
+            }
+        }
+    }
+
+    fn assert_air_bits_match(name: &str, actual: &[AirCell], expected: &[AirCell]) {
+        assert_eq!(actual.len(), expected.len(), "air count mismatch: {name}");
+        for (index, (actual, expected)) in actual.iter().zip(expected).enumerate() {
+            assert_eq!(
+                [
+                    actual.pressure.to_bits(),
+                    actual.velocity_x.to_bits(),
+                    actual.velocity_y.to_bits(),
+                    actual.ambient_temperature.to_bits(),
+                ],
+                [
+                    expected.pressure.to_bits(),
+                    expected.velocity_x.to_bits(),
+                    expected.velocity_y.to_bits(),
+                    expected.ambient_temperature.to_bits(),
+                ],
+                "air bit mismatch for {name} at {index}",
+            );
+        }
+    }
+
+    fn assert_air_is_finite_and_bounded(name: &str, air: &[AirCell]) {
+        for (index, cell) in air.iter().enumerate() {
+            assert!(
+                sand_shared::air_cell_is_valid(*cell),
+                "invalid air for {name} at {index}: {cell:?}",
+            );
+        }
+    }
+
+    fn assert_gpu_state_matches_reference(name: &str, gpu: &GpuSimulation, reference: &World) {
+        assert_cells_match(
+            name,
+            &gpu.readback_for_test().expect("differential cell readback"),
+            reference.cells(),
+        );
+        assert_air_matches(
+            name,
+            &gpu.readback_air_for_test()
+                .expect("differential canonical-air readback"),
+            reference.air_cells(),
+        );
+    }
+
+    fn air_norm(air: &[AirCell]) -> f64 {
+        air.iter()
+            .map(|cell| {
+                f64::from(cell.pressure).powi(2)
+                    + f64::from(cell.velocity_x).powi(2)
+                    + f64::from(cell.velocity_y).powi(2)
+                    + (f64::from(cell.ambient_temperature) / 100.0).powi(2)
+            })
+            .sum::<f64>()
+            .sqrt()
     }
 
     fn assert_counters(name: &str, counters: DebugCounters, cells: &[Cell]) {

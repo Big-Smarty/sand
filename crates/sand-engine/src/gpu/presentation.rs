@@ -8,7 +8,10 @@ use std::{
     collections::BTreeMap,
     ops::Range,
     slice,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
 use raw_window_handle::{HasDisplayHandle, HasWindowHandle};
@@ -106,6 +109,9 @@ pub enum PresentationError {
     /// TaskGraph execution failed for a reason other than an out-of-date swapchain.
     #[error("could not execute presentation graph: {0}")]
     Execute(String),
+    /// A submitted state restore failed, so authoritative GPU state is uncertain.
+    #[error("simulation state is poisoned after a submitted GPU operation failed")]
+    Poisoned,
     /// Camera coordinates or scale were non-finite or non-positive.
     #[error(
         "camera center must be finite and physical pixels per cell must be finite and positive"
@@ -238,7 +244,7 @@ pub enum OverlayError {
 /// Result of a requested presentation frame.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FrameOutcome {
-    /// A cell-and-overlay frame was submitted and presented.
+    /// A material/field frame plus overlay was submitted and presented.
     Presented,
     /// Rendering was skipped because one or both window dimensions were zero.
     SkippedZeroExtent,
@@ -246,12 +252,13 @@ pub enum FrameOutcome {
     SwapchainOutOfDate,
 }
 
-/// Owns the physical swapchain and its compiled cell/overlay TaskGraph.
+/// Owns the physical swapchain and its compiled Cell/air/overlay TaskGraph.
 pub struct Presentation {
     device: Arc<Device>,
     resources: Arc<Resources>,
     flight: Id<Flight>,
     execution_gate: Arc<Mutex<()>>,
+    poisoned: Arc<AtomicBool>,
     surface: Arc<Surface>,
     swapchain: Option<Id<Swapchain>>,
     format: Format,
@@ -440,6 +447,7 @@ impl Presentation {
                 },
             )
             .buffer_access(source.cells, AccessTypes::FRAGMENT_SHADER_STORAGE_READ)
+            .buffer_access(source.air, AccessTypes::FRAGMENT_SHADER_STORAGE_READ)
             .build();
         let overlay_node = task_graph
             .create_task_node(
@@ -467,10 +475,12 @@ impl Presentation {
             .map_err(|error| PresentationError::GraphCompile(error.to_string()))?;
 
         // SAFETY: the explicit fullscreen -> overlay edge orders the only two
-        // graphics nodes and their shared color attachment; both storage reads
-        // and both graph-wide host writes are declared. The selected queue
-        // supports graphics, belongs to this graph's device, and is also the
-        // presentation queue. The flight belongs to the same Resources.
+        // graphics nodes and their shared color attachment. Fullscreen declares
+        // authoritative Cell and canonical-A fragment reads; overlay declares
+        // vertex and atlas storage reads; both graph-wide overlay host writes
+        // are declared. The selected queue supports graphics, belongs to this
+        // graph's device, and is also the presentation queue. The flight belongs
+        // to the same Resources.
         let mut graph = unsafe {
             task_graph.compile(&CompileInfo {
                 queues: &[context.queue()],
@@ -498,16 +508,26 @@ impl Presentation {
             &Default::default(),
         ));
         let physical_cells = context.resources().buffer(source.cells).buffer().clone();
+        let physical_air = context.resources().buffer(source.air).buffer().clone();
         let descriptor_set = DescriptorSet::new(
             &allocator,
             &pipeline.layout().set_layouts()[0],
-            &[WriteDescriptorSet::buffer(
-                0,
-                &DescriptorBufferInfo {
-                    buffer: Some(&physical_cells),
-                    ..Default::default()
-                },
-            )],
+            &[
+                WriteDescriptorSet::buffer(
+                    0,
+                    &DescriptorBufferInfo {
+                        buffer: Some(&physical_cells),
+                        ..Default::default()
+                    },
+                ),
+                WriteDescriptorSet::buffer(
+                    1,
+                    &DescriptorBufferInfo {
+                        buffer: Some(&physical_air),
+                        ..Default::default()
+                    },
+                ),
+            ],
             &[],
         )
         .map_err(|error| PresentationError::Pipeline(error.to_string()))?;
@@ -562,6 +582,7 @@ impl Presentation {
             resources: context.resources().clone(),
             flight: context.flight(),
             execution_gate: context.execution_gate().clone(),
+            poisoned: source.poisoned,
             surface,
             swapchain,
             format,
@@ -583,7 +604,7 @@ impl Presentation {
                     center_x: source.width as f32 * 0.5,
                     center_y: source.height as f32 * 0.5,
                     physical_pixels_per_cell: 1.0,
-                    reserved: 0.0,
+                    field_mode: 0,
                 },
                 overlay: PackedOverlayFrame::default(),
             },
@@ -611,6 +632,14 @@ impl Presentation {
         Ok(())
     }
 
+    /// Selects the direct GPU field visualization used by subsequent frames.
+    ///
+    /// Unknown values intentionally fall back to the material palette in the
+    /// shader, matching [`sand_shared::presentation_cell_color`].
+    pub fn set_field_mode(&mut self, field_mode: u32) {
+        self.world.constants.field_mode = field_mode;
+    }
+
     /// Validates, atlas-packs, and retains an owned overlay for the next frame.
     pub fn set_overlay_frame(&mut self, frame: OverlayFrame) -> Result<(), OverlayError> {
         self.world.overlay = pack_overlay_frame(frame)?;
@@ -622,18 +651,20 @@ impl Presentation {
         self.world.overlay = PackedOverlayFrame::default();
     }
 
-    /// Waits, records cell and overlay draws, submits them, and presents.
+    /// Waits, records the selected material/air field and overlay, then presents.
     pub fn render(
         &mut self,
         requested_extent: [u32; 2],
         pre_present_notify: impl FnOnce(),
     ) -> Result<FrameOutcome, PresentationError> {
+        let gate = self.execution_gate.clone();
+        let _execution = gate.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if self.poisoned.load(Ordering::Acquire) {
+            return Err(PresentationError::Poisoned);
+        }
         if requested_extent.contains(&0) {
             return Ok(FrameOutcome::SkippedZeroExtent);
         }
-
-        let gate = self.execution_gate.clone();
-        let _execution = gate.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         self.resources
             .flight(self.flight)
             .wait(None)
@@ -667,7 +698,9 @@ impl Presentation {
 
         // SAFETY: this is the only graph and thread using the retained flight
         // or swapchain. The oldest frame was waited above and the resource map
-        // is exhaustive. Physical swapchains are created here with the same
+        // is exhaustive. The shared poison flag was checked while holding the
+        // same execution gate used by every simulation submission. Physical
+        // swapchains are created here with the same
         // format, color space, color-attachment usage, and exclusive sharing as
         // the virtual swapchain, and the graph declares the complete access.
         match unsafe {
@@ -1122,9 +1155,10 @@ impl Task for FullscreenTask {
             .descriptor_set
             .as_ref()
             .expect("descriptor set is installed with the graphics pipeline");
-        // SAFETY: set 0 uses the pipeline's reflected layout, names the exact
-        // authoritative physical buffer declared by this node's fragment-read
-        // access, has a full-range descriptor, and uses no dynamic offsets.
+        // SAFETY: set 0 uses the pipeline's reflected layout; both full-range
+        // descriptors name the exact authoritative Cell and AirCell buffers
+        // declared by this node's fragment-read accesses, with no dynamic
+        // offsets.
         unsafe {
             command_buffer.as_raw().bind_descriptor_sets(
                 PipelineBindPoint::Graphics,
@@ -1231,7 +1265,9 @@ mod tests {
     use std::sync::Arc;
 
     use sand_shared::{
-        EditCell, MaterialId, PRESENTATION_BACKGROUND_RGBA8, PresentationPushConstants,
+        AirCell, EditCell, FIELD_MODE_AMBIENT_TEMPERATURE, FIELD_MODE_PRESSURE,
+        FIELD_MODE_VELOCITY, MaterialId, PRESENTATION_BACKGROUND_RGBA8, PresentationPushConstants,
+        encode_fan_aux,
     };
     use vulkano::{
         buffer::{BufferCreateInfo, BufferUsage},
@@ -1250,7 +1286,18 @@ mod tests {
         graph::{AttachmentInfo, CompileInfo, ResourceMap, TaskGraph},
         resource::{AccessTypes, HostAccessType, ImageLayoutType},
     };
+    #[cfg(target_os = "linux")]
+    use winit::{
+        application::ApplicationHandler,
+        dpi::LogicalSize,
+        event::WindowEvent,
+        event_loop::{ActiveEventLoop, EventLoop},
+        platform::{wayland::EventLoopBuilderExtWayland, x11::EventLoopBuilderExtX11},
+        window::{Window, WindowId},
+    };
 
+    #[cfg(target_os = "linux")]
+    use crate::persistence::Snapshot;
     use crate::{EditBatch, SimulationConfig};
 
     use super::{
@@ -1259,6 +1306,8 @@ mod tests {
         PackedOverlayFrame, PresentationWorld, choose_extent, create_overlay_pipeline,
         create_pipeline, pack_overlay_frame,
     };
+    #[cfg(target_os = "linux")]
+    use super::{Presentation, PresentationCamera, PresentationError};
 
     fn overlay_triangle() -> OverlayFrame {
         OverlayFrame {
@@ -1355,6 +1404,158 @@ mod tests {
             choose_extent(Some([0, 0]), [1, 1], [4096, 4096], [1, 1]),
             None
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    struct PoisonedPresentationTestApp {
+        context: Option<GpuContext>,
+        simulation: Option<GpuSimulation>,
+        candidate: Snapshot,
+        window: Option<Arc<Window>>,
+        presentation: Option<Presentation>,
+        assertions_completed: bool,
+        cleaned_up_in_exiting: bool,
+    }
+
+    #[cfg(target_os = "linux")]
+    impl ApplicationHandler for PoisonedPresentationTestApp {
+        fn resumed(&mut self, event_loop: &ActiveEventLoop) {
+            if self.window.is_some() {
+                return;
+            }
+            let window = Arc::new(
+                event_loop
+                    .create_window(
+                        Window::default_attributes()
+                            .with_title("Sand poisoned-presentation test")
+                            .with_visible(false)
+                            .with_inner_size(LogicalSize::new(64.0, 64.0)),
+                    )
+                    .expect("hidden poison-test window"),
+            );
+            let size = window.inner_size();
+            let extent = [size.width.max(1), size.height.max(1)];
+            let context = self.context.as_ref().expect("test context");
+            let simulation = self.simulation.as_mut().expect("test simulation");
+            let mut presentation = Presentation::from_window(context, simulation, &window, extent)
+                .expect("poison-test presentation");
+
+            simulation.inject_post_submission_restore_failure_for_test();
+            assert!(matches!(
+                simulation.restore_snapshot(&self.candidate),
+                Err(super::super::SimulationError::Execute(_))
+            ));
+
+            presentation
+                .set_camera(PresentationCamera {
+                    center: [4.0, 4.0],
+                    physical_pixels_per_cell: 2.0,
+                })
+                .expect("CPU-only camera setter remains usable after poisoning");
+            presentation.set_field_mode(FIELD_MODE_PRESSURE);
+            let notify_window = window.clone();
+            assert!(matches!(
+                presentation.render(extent, move || notify_window.pre_present_notify()),
+                Err(PresentationError::Poisoned)
+            ));
+            presentation
+                .wait_idle()
+                .expect("cleanup wait remains usable after poisoning");
+
+            self.window = Some(window);
+            self.presentation = Some(presentation);
+            self.assertions_completed = true;
+            event_loop.exit();
+        }
+
+        fn window_event(
+            &mut self,
+            _event_loop: &ActiveEventLoop,
+            _window_id: WindowId,
+            _event: WindowEvent,
+        ) {
+        }
+
+        fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
+            if let Some(presentation) = self.presentation.take() {
+                presentation
+                    .wait_idle()
+                    .expect("poison-test presentation cleanup");
+                drop(presentation);
+            }
+            self.window.take();
+            self.simulation.take();
+            self.context.take();
+            self.cleaned_up_in_exiting = true;
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn poisoned_restore_rejects_actual_presentation_render_and_allows_cleanup() {
+        if std::env::var_os("SAND_GPU_TESTS").is_none() {
+            eprintln!("skipping Vulkan integration test; set SAND_GPU_TESTS=1 to run it");
+            return;
+        }
+        if std::env::var_os("WAYLAND_DISPLAY").is_none() && std::env::var_os("DISPLAY").is_none() {
+            eprintln!("skipping presentation poison test; no Linux display is available");
+            return;
+        }
+
+        let mut builder = EventLoop::<()>::builder();
+        EventLoopBuilderExtWayland::with_any_thread(&mut builder, true);
+        EventLoopBuilderExtX11::with_any_thread(&mut builder, true);
+        let event_loop = match builder.build() {
+            Ok(event_loop) => event_loop,
+            Err(error) => {
+                eprintln!("skipping presentation poison test; display is unavailable: {error}");
+                return;
+            }
+        };
+        let context = GpuContext::for_display(
+            super::super::GpuContextConfig {
+                validation: true,
+                ..Default::default()
+            },
+            &event_loop,
+        )
+        .expect("validation-enabled display GPU context");
+        let simulation = GpuSimulation::new(
+            &context,
+            SimulationConfig {
+                width: 8,
+                height: 8,
+                seed: 0x5eed_7007,
+            },
+        )
+        .expect("poison-test simulation");
+        let candidate = Snapshot::new(
+            8,
+            8,
+            0xdead_beef,
+            99,
+            vec![sand_shared::Cell::default(); 8 * 8],
+        )
+        .expect("poison-test restore candidate");
+        let mut app = PoisonedPresentationTestApp {
+            context: Some(context),
+            simulation: Some(simulation),
+            candidate,
+            window: None,
+            presentation: None,
+            assertions_completed: false,
+            cleaned_up_in_exiting: false,
+        };
+
+        event_loop
+            .run_app(&mut app)
+            .expect("poison-test event loop");
+        assert!(app.assertions_completed);
+        assert!(app.cleaned_up_in_exiting);
+        assert!(app.presentation.is_none());
+        assert!(app.window.is_none());
+        assert!(app.simulation.is_none());
+        assert!(app.context.is_none());
     }
 
     #[test]
@@ -1499,6 +1700,7 @@ mod tests {
                 },
             )
             .buffer_access(source.cells, AccessTypes::FRAGMENT_SHADER_STORAGE_READ)
+            .buffer_access(source.air, AccessTypes::FRAGMENT_SHADER_STORAGE_READ)
             .build();
         let overlay_node = task_graph
             .create_task_node(
@@ -1542,16 +1744,26 @@ mod tests {
             &Default::default(),
         ));
         let physical_cells = resources.buffer(source.cells).buffer().clone();
+        let physical_air = resources.buffer(source.air).buffer().clone();
         let descriptor_set = DescriptorSet::new(
             &allocator,
             &pipeline.layout().set_layouts()[0],
-            &[WriteDescriptorSet::buffer(
-                0,
-                &DescriptorBufferInfo {
-                    buffer: Some(&physical_cells),
-                    ..Default::default()
-                },
-            )],
+            &[
+                WriteDescriptorSet::buffer(
+                    0,
+                    &DescriptorBufferInfo {
+                        buffer: Some(&physical_cells),
+                        ..Default::default()
+                    },
+                ),
+                WriteDescriptorSet::buffer(
+                    1,
+                    &DescriptorBufferInfo {
+                        buffer: Some(&physical_air),
+                        ..Default::default()
+                    },
+                ),
+            ],
             &[],
         )
         .expect("offscreen descriptor");
@@ -1605,7 +1817,7 @@ mod tests {
                 center_x: WIDTH as f32 * 0.5,
                 center_y: HEIGHT as f32 * 0.5,
                 physical_pixels_per_cell: 1.0,
-                reserved: 0.0,
+                field_mode: 0,
             },
             overlay: PackedOverlayFrame::default(),
         };
@@ -1683,6 +1895,86 @@ mod tests {
         );
         world.overlay = PackedOverlayFrame::default();
 
+        let field_y = 2;
+        simulation
+            .apply_edits(&EditBatch {
+                edits: [
+                    (4, MaterialId::Empty, 0),
+                    (5, MaterialId::Empty, 0),
+                    (6, MaterialId::Wall, encode_fan_aux(1.0, -1.0)),
+                    (7, MaterialId::Wall, 0),
+                    (8, MaterialId::Empty, 0),
+                ]
+                .into_iter()
+                .enumerate()
+                .map(|(sequence, (x, material, parameter))| EditCell {
+                    index: field_y * WIDTH + x,
+                    material_id: material as u32,
+                    parameter,
+                    sequence: sequence as u32,
+                })
+                .collect(),
+            })
+            .expect("seed field presentation cells");
+        let mut air = vec![AirCell::default(); simulation.air_dimensions().count as usize];
+        air[1] = AirCell {
+            pressure: 4.0,
+            velocity_x: -2.0,
+            velocity_y: 4.0,
+            ambient_temperature: 1_000.0,
+        };
+        air[2] = AirCell {
+            pressure: -4.0,
+            velocity_x: 4.0,
+            velocity_y: -2.0,
+            ambient_temperature: -100.0,
+        };
+        simulation
+            .overwrite_air_for_test(&air)
+            .expect("seed canonical presentation air");
+
+        world.constants.field_mode = FIELD_MODE_PRESSURE;
+        let pressure =
+            execute_offscreen(&context, &graph, &world, virtual_target, target, readback);
+        assert_eq!(pixel_at(&pressure, WIDTH, 4, field_y), [128, 0, 0, 255]);
+        assert_eq!(
+            pixel_at(&pressure, WIDTH, 5, field_y),
+            pixel_at(&pressure, WIDTH, 4, field_y),
+            "fine cells in one 4x4 coarse block must sample the same air",
+        );
+        assert_eq!(pixel_at(&pressure, WIDTH, 8, field_y), [0, 0, 128, 255]);
+        assert_eq!(
+            pixel_at(&pressure, WIDTH, 6, field_y),
+            [0x40, 0xc0, 0xff, 0xff],
+            "tagged fans override every field palette",
+        );
+        assert_eq!(
+            pixel_at(&pressure, WIDTH, 7, field_y),
+            hard_coded_color(MaterialId::Wall).to_le_bytes(),
+            "ordinary Walls override every field palette",
+        );
+
+        world.constants.field_mode = FIELD_MODE_VELOCITY;
+        let velocity =
+            execute_offscreen(&context, &graph, &world, virtual_target, target, readback);
+        assert_eq!(pixel_at(&velocity, WIDTH, 4, field_y), [128, 128, 255, 255]);
+        assert_eq!(pixel_at(&velocity, WIDTH, 8, field_y), [255, 0, 128, 255]);
+
+        world.constants.field_mode = FIELD_MODE_AMBIENT_TEMPERATURE;
+        let ambient = execute_offscreen(&context, &graph, &world, virtual_target, target, readback);
+        assert_eq!(pixel_at(&ambient, WIDTH, 4, field_y), [255, 128, 0, 255]);
+        assert_eq!(pixel_at(&ambient, WIDTH, 8, field_y), [0, 0, 128, 255]);
+
+        world.constants.field_mode = u32::MAX;
+        let fallback =
+            execute_offscreen(&context, &graph, &world, virtual_target, target, readback);
+        assert_eq!(
+            pixel_at(&fallback, WIDTH, 4, field_y),
+            hard_coded_color(MaterialId::Empty).to_le_bytes(),
+            "unknown field modes must fall back to materials",
+        );
+        world.constants.field_mode = 0;
+
         simulation
             .step(&EditBatch {
                 edits: vec![EditCell {
@@ -1716,6 +2008,11 @@ mod tests {
             MaterialId::Smoke => 0xBE8C_827D,
             _ => 0xFFFF_00FF,
         }
+    }
+
+    fn pixel_at(pixels: &[u8], width: u32, x: u32, y: u32) -> [u8; 4] {
+        let offset = ((y * width + x) * 4) as usize;
+        pixels[offset..offset + 4].try_into().unwrap()
     }
 
     fn overlay_vertex(position_points: [f32; 2]) -> OverlayInputVertex {

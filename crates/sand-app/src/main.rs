@@ -9,14 +9,17 @@ use sand_app::overlay_prepare::{
     PreparedWrapMode,
 };
 use sand_engine::gpu::{
-    GpuContext, GpuContextConfig, GpuSimulation, OverlayDraw, OverlayFilter, OverlayFrame,
-    OverlayInputVertex, OverlayTexture, OverlayTextureId, Presentation, PresentationCamera,
+    GpuContext, GpuContextConfig, GpuSimulation, InspectedState, OverlayDraw, OverlayFilter,
+    OverlayFrame, OverlayInputVertex, OverlayTexture, OverlayTextureId, Presentation,
+    PresentationCamera,
 };
 use sand_engine::persistence::{load_file, save_file_atomic};
 use sand_engine::screenshot::write_png_collision_safe;
 use sand_engine::{EditBatch, SimulationConfig};
 use sand_shared::{
-    Cell, EditCell, MaterialId, THERMAL_BURNING, THERMAL_INITIALIZED, THERMAL_LIFETIME_MASK,
+    EditCell, FAN_TARGET_MAX, FAN_TARGET_MIN, FIELD_MODE_AMBIENT_TEMPERATURE, FIELD_MODE_MATERIAL,
+    FIELD_MODE_PRESSURE, FIELD_MODE_VELOCITY, MaterialId, THERMAL_BURNING, THERMAL_INITIALIZED,
+    THERMAL_LIFETIME_MASK, cell_is_fan_wall, decode_fan_aux, encode_fan_aux,
     material_metadata_or_inert,
 };
 use winit::{
@@ -46,9 +49,10 @@ struct App {
     grid: [u32; 2],
     cursor_physical: [f64; 2],
     stroke_last: Option<[i32; 2]>,
-    stroke_material: Option<MaterialId>,
+    stroke_paint: Option<(MaterialId, u32)>,
     pan_start: Option<([f64; 2], [f64; 2])>,
-    inspected: Option<([u32; 2], Cell)>,
+    inspected: Option<InspectedState>,
+    field_mode: u32,
     persistence_status: Option<String>,
     overlay_preparer: OverlayPreparer,
 }
@@ -74,9 +78,10 @@ impl App {
             grid: [config.width, config.height],
             cursor_physical: [0.0, 0.0],
             stroke_last: None,
-            stroke_material: None,
+            stroke_paint: None,
             pan_start: None,
             inspected: None,
+            field_mode: FIELD_MODE_MATERIAL,
             persistence_status: None,
             overlay_preparer: OverlayPreparer::new(OverlayLimits::default()),
         })
@@ -153,24 +158,35 @@ impl App {
             self.interaction.tool
         };
         match tool {
-            Tool::Brush | Tool::Erase => {
+            Tool::Brush | Tool::Erase | Tool::Fan => {
                 if let Some(cell) = self.cursor_cell(window) {
-                    let material = if tool == Tool::Erase {
-                        MaterialId::Empty
-                    } else {
-                        self.interaction.selected_material
+                    let paint = match tool {
+                        Tool::Erase => (MaterialId::Empty, 0),
+                        Tool::Fan => (
+                            MaterialId::Wall,
+                            encode_fan_aux(
+                                self.interaction.fan_target[0],
+                                self.interaction.fan_target[1],
+                            ),
+                        ),
+                        Tool::Brush => (self.interaction.selected_material, 0),
+                        Tool::Inspect | Tool::Pan => unreachable!("matched paint tool"),
                     };
-                    self.interaction
-                        .stamp([cell[0] as i32, cell[1] as i32], self.grid, material);
+                    self.interaction.stamp(
+                        [cell[0] as i32, cell[1] as i32],
+                        self.grid,
+                        paint.0,
+                        paint.1,
+                    );
                     self.stroke_last = Some([cell[0] as i32, cell[1] as i32]);
-                    self.stroke_material = Some(material);
+                    self.stroke_paint = Some(paint);
                 }
             }
             Tool::Inspect => {
                 if let Some(cell) = self.cursor_cell(window) {
                     let index = cell[1] * self.grid[0] + cell[0];
-                    match self.simulation.inspect_cell(index) {
-                        Ok(Some(value)) => self.inspected = Some((cell, value)),
+                    match self.simulation.inspect_state(index) {
+                        Ok(Some(value)) => self.inspected = Some(value),
                         Ok(None) => self.inspected = None,
                         Err(error) => tracing::warn!(%error, "inspection failed"),
                     }
@@ -200,17 +216,18 @@ impl App {
             return;
         };
         let current = [cell[0] as i32, cell[1] as i32];
-        let material = self
-            .stroke_material
-            .unwrap_or(self.interaction.selected_material);
-        self.interaction.stroke(last, current, self.grid, material);
+        let paint = self
+            .stroke_paint
+            .unwrap_or((self.interaction.selected_material, 0));
+        self.interaction
+            .stroke(last, current, self.grid, paint.0, paint.1);
         self.stroke_last = Some(current);
     }
 
     fn end_pointer(&mut self) {
         self.interaction.pointer_owner = None;
         self.stroke_last = None;
-        self.stroke_material = None;
+        self.stroke_paint = None;
         self.pan_start = None;
     }
 
@@ -220,6 +237,7 @@ impl App {
             KeyCode::Period => self.interaction.queue_step(),
             KeyCode::KeyB => self.interaction.tool = Tool::Brush,
             KeyCode::KeyE => self.interaction.tool = Tool::Erase,
+            KeyCode::KeyF => self.interaction.tool = Tool::Fan,
             KeyCode::KeyI => self.interaction.tool = Tool::Inspect,
             KeyCode::KeyH => self.interaction.tool = Tool::Pan,
             KeyCode::BracketLeft => {
@@ -257,87 +275,152 @@ impl App {
             egui::Panel::left("sandbox_tools")
                 .resizable(false)
                 .show(root_ui, |ui| {
-                    ui.heading("Sand");
-                    ui.horizontal(|ui| {
-                        if ui
-                            .button(if self.interaction.paused {
-                                "Run"
-                            } else {
-                                "Pause"
-                            })
-                            .clicked()
-                        {
-                            self.interaction.toggle_pause();
-                        }
-                        if ui.button("Step").clicked() {
-                            self.interaction.queue_step();
-                        }
-                    });
-                    ui.horizontal(|ui| {
-                        save_requested = ui.button("Save").clicked();
-                        load_requested = ui.button("Load").clicked();
-                    });
-                    screenshot_requested = ui.button("Screenshot").clicked();
-                    ui.separator();
-                    for tool in [Tool::Brush, Tool::Erase, Tool::Inspect, Tool::Pan] {
-                        ui.selectable_value(&mut self.interaction.tool, tool, format!("{tool:?}"));
-                    }
-                    ui.add(
-                        egui::Slider::new(&mut self.interaction.brush_radius, 0..=64)
-                            .text("radius"),
-                    );
-                    ui.separator();
-                    for material in [
-                        MaterialId::Empty,
-                        MaterialId::Wall,
-                        MaterialId::Sand,
-                        MaterialId::Stone,
-                        MaterialId::Metal,
-                        MaterialId::Water,
-                        MaterialId::Oil,
-                        MaterialId::Smoke,
-                        MaterialId::Steam,
-                        MaterialId::Fire,
-                        MaterialId::Wood,
-                        MaterialId::Ice,
-                        MaterialId::Lava,
-                    ] {
-                        let rgba = material_metadata_or_inert(material as u32)
-                            .color_rgba8
-                            .to_le_bytes();
-                        let label = format!("{material:?}");
-                        let button =
-                            egui::Button::new(label).fill(egui::Color32::from_rgba_unmultiplied(
-                                rgba[0], rgba[1], rgba[2], rgba[3],
-                            ));
-                        if ui.add(button).clicked() {
-                            self.interaction.selected_material = material;
-                            self.interaction.tool = Tool::Brush;
-                        }
-                    }
-                    ui.separator();
-                    ui.label(format!("tick {}", self.simulation.tick_count()));
-                    if let Some((cell, value)) = inspected {
-                        ui.label(format!("cell {},{}", cell[0], cell[1]));
-                        ui.label(format!("material {}", value.material_id));
-                        ui.label(format!("flags {:#010x}", value.flags_lifetime));
-                        ui.label(format!(
-                            "lifetime {} · burning {} · thermal init {}",
-                            value.flags_lifetime & THERMAL_LIFETIME_MASK,
-                            value.flags_lifetime & THERMAL_BURNING != 0,
-                            value.flags_lifetime & THERMAL_INITIALIZED != 0,
-                        ));
-                        ui.label(format!(
-                            "temperature {} ({:#010x})",
-                            value.temperature,
-                            value.temperature.to_bits()
-                        ));
-                        ui.label(format!("aux {:#010x}", value.aux));
-                    }
-                    if let Some(status) = &self.persistence_status {
+                    egui::ScrollArea::vertical().show(ui, |ui| {
+                        ui.heading("Sand");
+                        ui.horizontal(|ui| {
+                            if ui
+                                .button(if self.interaction.paused {
+                                    "Run"
+                                } else {
+                                    "Pause"
+                                })
+                                .clicked()
+                            {
+                                self.interaction.toggle_pause();
+                            }
+                            if ui.button("Step").clicked() {
+                                self.interaction.queue_step();
+                            }
+                        });
+                        ui.horizontal(|ui| {
+                            save_requested = ui.button("Save").clicked();
+                            load_requested = ui.button("Load").clicked();
+                        });
+                        screenshot_requested = ui.button("Screenshot").clicked();
                         ui.separator();
-                        ui.label(status);
-                    }
+                        for tool in [
+                            Tool::Brush,
+                            Tool::Erase,
+                            Tool::Fan,
+                            Tool::Inspect,
+                            Tool::Pan,
+                        ] {
+                            ui.selectable_value(
+                                &mut self.interaction.tool,
+                                tool,
+                                format!("{tool:?}"),
+                            );
+                        }
+                        ui.add(
+                            egui::Slider::new(&mut self.interaction.brush_radius, 0..=64)
+                                .text("radius"),
+                        );
+                        if self.interaction.tool == Tool::Fan {
+                            ui.label("Fan target velocity (positive Y is down)");
+                            ui.add(
+                                egui::Slider::new(
+                                    &mut self.interaction.fan_target[0],
+                                    FAN_TARGET_MIN..=FAN_TARGET_MAX,
+                                )
+                                .step_by(1.0 / 32.0)
+                                .text("velocity X"),
+                            );
+                            ui.add(
+                                egui::Slider::new(
+                                    &mut self.interaction.fan_target[1],
+                                    FAN_TARGET_MIN..=FAN_TARGET_MAX,
+                                )
+                                .step_by(1.0 / 32.0)
+                                .text("velocity Y"),
+                            );
+                        }
+                        ui.separator();
+                        ui.label("Display");
+                        for (mode, label) in [
+                            (FIELD_MODE_MATERIAL, "Materials"),
+                            (FIELD_MODE_PRESSURE, "Pressure"),
+                            (FIELD_MODE_VELOCITY, "Velocity"),
+                            (FIELD_MODE_AMBIENT_TEMPERATURE, "Ambient heat"),
+                        ] {
+                            ui.selectable_value(&mut self.field_mode, mode, label);
+                        }
+                        ui.separator();
+                        for material in [
+                            MaterialId::Empty,
+                            MaterialId::Wall,
+                            MaterialId::Sand,
+                            MaterialId::Stone,
+                            MaterialId::Metal,
+                            MaterialId::Water,
+                            MaterialId::Oil,
+                            MaterialId::Smoke,
+                            MaterialId::Steam,
+                            MaterialId::Fire,
+                            MaterialId::Wood,
+                            MaterialId::Ice,
+                            MaterialId::Lava,
+                        ] {
+                            let rgba = material_metadata_or_inert(material as u32)
+                                .color_rgba8
+                                .to_le_bytes();
+                            let label = format!("{material:?}");
+                            let button = egui::Button::new(label).fill(
+                                egui::Color32::from_rgba_unmultiplied(
+                                    rgba[0], rgba[1], rgba[2], rgba[3],
+                                ),
+                            );
+                            if ui.add(button).clicked() {
+                                self.interaction.selected_material = material;
+                                self.interaction.tool = Tool::Brush;
+                            }
+                        }
+                        ui.separator();
+                        ui.label(format!("tick {}", self.simulation.tick_count()));
+                        if let Some(value) = inspected {
+                            ui.label(format!(
+                                "cell {},{} · air {},{}",
+                                value.cell_coordinates[0],
+                                value.cell_coordinates[1],
+                                value.air_coordinates[0],
+                                value.air_coordinates[1],
+                            ));
+                            ui.label(format!("material {}", value.cell.material_id));
+                            ui.label(format!("flags {:#010x}", value.cell.flags_lifetime));
+                            ui.label(format!(
+                                "lifetime {} · burning {} · thermal init {}",
+                                value.cell.flags_lifetime & THERMAL_LIFETIME_MASK,
+                                value.cell.flags_lifetime & THERMAL_BURNING != 0,
+                                value.cell.flags_lifetime & THERMAL_INITIALIZED != 0,
+                            ));
+                            ui.label(format!(
+                                "temperature {} ({:#010x})",
+                                value.cell.temperature,
+                                value.cell.temperature.to_bits()
+                            ));
+                            ui.label(format!("aux {:#010x}", value.cell.aux));
+                            ui.label(format!("pressure {:.5}", value.air.pressure));
+                            ui.label(format!(
+                                "velocity {:.5}, {:.5}",
+                                value.air.velocity_x, value.air.velocity_y
+                            ));
+                            ui.label(format!(
+                                "ambient temperature {:.5}",
+                                value.air.ambient_temperature
+                            ));
+                            if cell_is_fan_wall(value.cell)
+                                && let Some(target) = decode_fan_aux(value.cell.aux)
+                            {
+                                ui.label(format!(
+                                    "fan target {:.5}, {:.5}",
+                                    target.velocity_x, target.velocity_y
+                                ));
+                            }
+                        }
+                        if let Some(status) = &self.persistence_status {
+                            ui.separator();
+                            ui.label(status);
+                        }
+                    });
                 });
         });
         let state = self
@@ -627,6 +710,7 @@ impl ApplicationHandler for App {
                     event_loop.exit();
                     return;
                 }
+                presentation.set_field_mode(self.field_mode);
                 if let Err(error) =
                     presentation.render([size.width, size.height], || window.pre_present_notify())
                 {

@@ -14,6 +14,8 @@ Running submits one full edit-plus-four-partition step per requested simulation 
 
 The camera ABI is a frozen 32-byte push-constant value: four `u32` grid/framebuffer dimensions followed by `f32` center x/y, physical pixels per cell, and a zero reserved field. Grid coordinates name cell corners, so cell `(x, y)` has center `(x + 0.5, y + 0.5)`. The shader maps physical framebuffer sample positions through this camera, uses nearest row-major cells inside `[0, width) × [0, height)`, and emits packed RGBA8 `0xFF0F0A08` outside it. Presentation rejects non-finite centers and non-finite/non-positive scale before publishing camera state.
 
+Phase 7 preserves the first seven fields and the 32-byte size but repurposes the byte-28 reserved word as `u32 field_mode`; it also adds canonical-air binding 1. This paragraph remains the historical Phase 5 ABI at its exit gate.
+
 ## In-tree overlay renderer
 
 Presentation adds a second graphics task after direct cell rendering on the same framebuffer: `cells → egui overlay`. The app tessellates egui and expands indexed meshes into bounded `OverlayVertex` storage. The overlay task declares host writes and vertex/atlas shader reads, uploads the current vertex prefix and managed font-atlas pixels through `TaskContext`, then issues one alpha-blended draw per physical-pixel clip rectangle with dynamic scissor. Rust-gpu overlay vertex/fragment entry points read storage-bound vertices and RGBA8 atlas pixels; no external Vulkano renderer or legacy submission path is used. Capacities and texture dimensions are checked before upload, and overflow returns a typed error rather than truncating.
@@ -27,6 +29,8 @@ High-DPI acceptance covers 1.0, 1.5, and 2.0 scale factors: point/pixel conversi
 Save is an explicit user-requested staged GPU snapshot under the context execution gate. File replacement writes and syncs a unique same-directory temporary file, renames atomically, then syncs the directory on Unix. Load validates fully before replacing GPU state, then uploads complete cells and resumes seed/tick. Failures leave the current simulation and existing save untouched.
 
 Screenshots are explicit user requests. They use a synchronized snapshot, the shared material palette, and a deterministic RGBA8 PNG encoder; filenames are collision-safe. Screenshot/save/inspect transfers may wait the flight but never enter the normal frame path.
+
+Phase 7 supersedes the current save encoder with an 88-byte-header V2 containing canonical AirCells while retaining strict V1 decode migration to zero air. Screenshots remain material-mode images and now share the tagged-fan color with presentation. The V1 layout and evidence below remain the historical Phase 5 gate rather than a description of the current encoder.
 
 ## Acceptance
 

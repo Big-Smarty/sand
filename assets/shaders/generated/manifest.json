@@ -1,6 +1,31 @@
 [
   {
     "source_path": "../../assets/shaders/generated/sand_shaders.spv",
+    "entry_point": "air_cell_couple",
+    "wgsl_entry_point": "air_cell_couple"
+  },
+  {
+    "source_path": "../../assets/shaders/generated/sand_shaders.spv",
+    "entry_point": "air_pressure",
+    "wgsl_entry_point": "air_pressure"
+  },
+  {
+    "source_path": "../../assets/shaders/generated/sand_shaders.spv",
+    "entry_point": "air_sources",
+    "wgsl_entry_point": "air_sources"
+  },
+  {
+    "source_path": "../../assets/shaders/generated/sand_shaders.spv",
+    "entry_point": "air_transport",
+    "wgsl_entry_point": "air_transport"
+  },
+  {
+    "source_path": "../../assets/shaders/generated/sand_shaders.spv",
+    "entry_point": "air_velocity",
+    "wgsl_entry_point": "air_velocity"
+  },
+  {
+    "source_path": "../../assets/shaders/generated/sand_shaders.spv",
     "entry_point": "apply_edits",
     "wgsl_entry_point": "apply_edits"
   },

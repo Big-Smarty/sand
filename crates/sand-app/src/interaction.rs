@@ -9,6 +9,7 @@ use sand_shared::{EditCell, MaterialId};
 pub enum Tool {
     Brush,
     Erase,
+    Fan,
     Inspect,
     Pan,
 }
@@ -118,11 +119,13 @@ pub struct SandboxState {
     pub selected_material: MaterialId,
     pub tool: Tool,
     pub brush_radius: u32,
+    /// Quantized target velocity painted by the Fan tool; positive Y is down.
+    pub fan_target: [f32; 2],
     pub camera: Camera,
     pub paused: bool,
     pub queued_steps: u32,
     pub pointer_owner: Option<PointerOwner>,
-    pending: BTreeMap<u32, (u64, MaterialId)>,
+    pending: BTreeMap<u32, (u64, MaterialId, u32)>,
     command_ordinal: u64,
 }
 
@@ -132,6 +135,7 @@ impl SandboxState {
             selected_material: MaterialId::Sand,
             tool: Tool::Brush,
             brush_radius: 2,
+            fan_target: [1.0, 0.0],
             camera: Camera::new(width, height),
             paused: false,
             queued_steps: 0,
@@ -154,7 +158,7 @@ impl SandboxState {
         }
     }
 
-    pub fn stamp(&mut self, center: [i32; 2], grid: [u32; 2], material: MaterialId) {
+    pub fn stamp(&mut self, center: [i32; 2], grid: [u32; 2], material: MaterialId, aux: u32) {
         let radius = self.brush_radius as i32;
         for dy in -radius..=radius {
             for dx in -radius..=radius {
@@ -169,26 +173,33 @@ impl SandboxState {
                 self.command_ordinal = self.command_ordinal.saturating_add(1);
                 self.pending.insert(
                     y as u32 * grid[0] + x as u32,
-                    (self.command_ordinal, material),
+                    (self.command_ordinal, material, aux),
                 );
             }
         }
     }
 
-    pub fn stroke(&mut self, from: [i32; 2], to: [i32; 2], grid: [u32; 2], material: MaterialId) {
+    pub fn stroke(
+        &mut self,
+        from: [i32; 2],
+        to: [i32; 2],
+        grid: [u32; 2],
+        material: MaterialId,
+        aux: u32,
+    ) {
         for point in supercover_line(from, to) {
-            self.stamp(point, grid, material);
+            self.stamp(point, grid, material, aux);
         }
     }
 
     pub fn take_frame_actions(&mut self) -> FrameActions {
         let mut edits = Vec::with_capacity(self.pending.len());
-        for (sequence, (index, (_, material))) in self.pending.iter().enumerate() {
+        for (sequence, (index, (_, material, aux))) in self.pending.iter().enumerate() {
             edits.push(EditCell {
                 index: *index,
                 material_id: *material as u32,
                 sequence: sequence as u32,
-                ..Default::default()
+                parameter: *aux,
             });
         }
         self.pending.clear();
@@ -294,8 +305,8 @@ mod tests {
     fn brush_is_clipped_unique_sorted_and_last_command_wins() {
         let mut state = SandboxState::new(8, 8);
         state.brush_radius = 1;
-        state.stroke([0, 0], [4, 4], [8, 8], MaterialId::Water);
-        state.stamp([2, 2], [8, 8], MaterialId::Empty);
+        state.stroke([0, 0], [4, 4], [8, 8], MaterialId::Water, 0x1234);
+        state.stamp([2, 2], [8, 8], MaterialId::Empty, 0);
         state.paused = true;
         let actions = state.take_frame_actions();
         assert!(actions.edit_only);
@@ -314,6 +325,30 @@ mod tests {
             .find(|edit| edit.index == 18)
             .unwrap();
         assert_eq!(center.material_id, MaterialId::Empty as u32);
+        assert_eq!(center.parameter, 0);
+    }
+
+    #[test]
+    fn fan_paint_preserves_the_exact_quantized_aux_payload() {
+        let mut state = SandboxState::new(8, 8);
+        state.brush_radius = 0;
+        let aux = sand_shared::encode_fan_aux(1.0, -0.5);
+        state.stroke([2, 3], [4, 3], [8, 8], MaterialId::Wall, aux);
+        state.paused = true;
+        let actions = state.take_frame_actions();
+        assert_eq!(actions.edits.edits.len(), 3);
+        assert!(
+            actions.edits.edits.iter().all(|edit| {
+                edit.material_id == MaterialId::Wall as u32 && edit.parameter == aux
+            })
+        );
+        assert_eq!(
+            sand_shared::decode_fan_aux(aux),
+            Some(sand_shared::FanTarget {
+                velocity_x: 1.0,
+                velocity_y: -0.5,
+            })
+        );
     }
 
     #[test]

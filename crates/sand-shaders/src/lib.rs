@@ -7,14 +7,18 @@ use sand_shared::SimPushConstants;
 
 #[cfg(target_arch = "spirv")]
 use sand_shared::{
-    Cell, EditCell, MATERIAL_ID_COUNT, MaterialId, OverlayPushConstants, OverlayVertex,
+    AIR_NEIGHBOR_EAST, AIR_NEIGHBOR_NORTH, AIR_NEIGHBOR_SOUTH, AIR_NEIGHBOR_WEST,
+    AIR_OBSTRUCTION_BLOCKED, AIR_SCALE, AirCell, AirSourceAccumulator, Cell, EditCell,
+    MATERIAL_ID_COUNT, MaterialId, OverlayPushConstants, OverlayVertex,
     PRESENTATION_BACKGROUND_RGBA8, PRESENTATION_OUTSIDE_GRID, PresentationPushConstants,
     THERMAL_EVENT_BURNOUT, THERMAL_EVENT_EXTINGUISHMENT, THERMAL_EVENT_IGNITION,
     THERMAL_EVENT_PHASE_TRANSITION, THERMAL_EVENT_REPAIRED_OR_CLAMPED, THERMAL_NEIGHBOR_EAST,
-    THERMAL_NEIGHBOR_NORTH, THERMAL_NEIGHBOR_SOUTH, THERMAL_NEIGHBOR_WEST, counter_random,
-    default_cell_for_material_id, evaluate_thermal_cell, material_metadata_or_inert,
-    presentation_cell_index, thermal_cell_is_burning, thermal_cell_is_cold, thermal_cell_is_hot,
-    update_matter_block, update_thermal_pair,
+    THERMAL_NEIGHBOR_NORTH, THERMAL_NEIGHBOR_SOUTH, THERMAL_NEIGHBOR_WEST, accumulate_air_source,
+    air_extent, counter_random, couple_cell_to_ambient, default_cell_for_material_id,
+    evaluate_thermal_cell_at_pressure, presentation_cell_color, presentation_cell_index,
+    thermal_cell_is_burning, thermal_cell_is_cold, thermal_cell_is_hot, update_air_after_coupling,
+    update_air_pressure, update_air_sources, update_air_transport, update_air_velocity,
+    update_matter_block_with_air, update_thermal_pair,
 };
 
 #[cfg(target_arch = "spirv")]
@@ -76,6 +80,7 @@ pub fn apply_edits(
 #[spirv(compute(threads(8, 8)))]
 pub fn matter_partition(
     #[spirv(storage_buffer, descriptor_set = 0, binding = 0)] cells: &mut [Cell],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 1)] air: &[AirCell],
     #[spirv(push_constant)] constants: &SimPushConstants,
     #[spirv(global_invocation_id)] id: UVec3,
 ) {
@@ -107,7 +112,16 @@ pub fn matter_partition(
         constants.partition,
         constants.seed,
     );
-    let updated = update_matter_block(block, random);
+    let air_width = air_extent(constants.width);
+    let air_x = (origin_x + 1) / AIR_SCALE;
+    let air_y = (origin_y + 1) / AIR_SCALE;
+    let air_index = air_y * air_width + air_x;
+    let local_air = if (air_index as usize) < air.len() {
+        air[air_index as usize]
+    } else {
+        AirCell::default()
+    };
+    let updated = update_matter_block_with_air(block, random, local_air);
     cells[indices[0] as usize] = updated[0];
     cells[indices[1] as usize] = updated[1];
     cells[indices[2] as usize] = updated[2];
@@ -150,6 +164,57 @@ pub fn thermal_pair(
     cells[second_index as usize] = result.second;
 }
 
+/// Exchanges heat between one coarse ambient cell and its clipped 4×4 fine block.
+///
+/// One invocation owns the complete fine block and the corresponding canonical
+/// air destination. The original ambient value is reused for every fine Cell,
+/// so the aggregate energy exchange needs no atomics.
+#[cfg(target_arch = "spirv")]
+#[spirv(compute(threads(8, 8)))]
+pub fn air_cell_couple(
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 0)] cells: &mut [Cell],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 1)] air: &mut [AirCell],
+    #[spirv(push_constant)] constants: &SimPushConstants,
+    #[spirv(global_invocation_id)] id: UVec3,
+) {
+    let air_width = air_extent(constants.width);
+    let air_height = air_extent(constants.height);
+    if id.x >= air_width || id.y >= air_height {
+        return;
+    }
+    let air_index = id.y * air_width + id.x;
+    if air_index as usize >= air.len() {
+        return;
+    }
+    let original_air = air[air_index as usize];
+    let ambient_temperature = original_air.ambient_temperature;
+    let origin_x = id.x * AIR_SCALE;
+    let origin_y = id.y * AIR_SCALE;
+    let mut energy_to_cells = 0.0_f32;
+    let mut local_y = 0_u32;
+    while local_y < AIR_SCALE {
+        let y = origin_y + local_y;
+        if y < constants.height {
+            let mut local_x = 0_u32;
+            while local_x < AIR_SCALE {
+                let x = origin_x + local_x;
+                if x < constants.width {
+                    let cell_index = y * constants.width + x;
+                    if (cell_index as usize) < cells.len() {
+                        let result =
+                            couple_cell_to_ambient(cells[cell_index as usize], ambient_temperature);
+                        cells[cell_index as usize] = result.cell;
+                        energy_to_cells += result.energy_to_cell;
+                    }
+                }
+                local_x += 1;
+            }
+        }
+        local_y += 1;
+    }
+    air[air_index as usize] = update_air_after_coupling(original_air, energy_to_cells);
+}
+
 /// Produces one synchronous lifecycle/reaction proposal per authoritative cell.
 ///
 /// All invocations read the stable post-conduction grid and write only their
@@ -161,6 +226,7 @@ pub fn thermal_evaluate(
     #[spirv(storage_buffer, descriptor_set = 0, binding = 0)] cells: &[Cell],
     #[spirv(storage_buffer, descriptor_set = 0, binding = 1)] proposals: &mut [Cell],
     #[spirv(storage_buffer, descriptor_set = 0, binding = 2)] diagnostics: &mut [u32],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 3)] air: &[AirCell],
     #[spirv(push_constant)] constants: &SimPushConstants,
     #[spirv(global_invocation_id)] id: UVec3,
 ) {
@@ -189,7 +255,19 @@ pub fn thermal_evaluate(
         neighbors[3] = cells[(index - 1) as usize];
         neighbor_mask |= THERMAL_NEIGHBOR_WEST;
     }
-    let result = evaluate_thermal_cell(cells[index as usize], neighbors, neighbor_mask);
+    let air_width = air_extent(constants.width);
+    let air_index = (y / AIR_SCALE) * air_width + x / AIR_SCALE;
+    let local_pressure = if (air_index as usize) < air.len() {
+        air[air_index as usize].pressure
+    } else {
+        0.0
+    };
+    let result = evaluate_thermal_cell_at_pressure(
+        cells[index as usize],
+        neighbors,
+        neighbor_mask,
+        local_pressure,
+    );
     proposals[index as usize] = result.cell;
 
     if result.events & THERMAL_EVENT_REPAIRED_OR_CLAMPED != 0 {
@@ -207,6 +285,71 @@ pub fn thermal_evaluate(
     if result.events & THERMAL_EVENT_BURNOUT != 0 {
         increment_diagnostic(diagnostics, 4);
     }
+}
+
+/// Builds obstruction and source state while copying canonical air A into B.
+///
+/// Stable Cells provide walls and the old side of Oil ignition, while the
+/// completely evaluated packed proposal snapshot provides ordinary sources
+/// and the new side of that transition. Every invocation fully overwrites one
+/// packed AirCell and one mask word.
+#[cfg(target_arch = "spirv")]
+#[spirv(compute(threads(8, 8)))]
+pub fn air_sources(
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 0)] cells: &[Cell],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 1)] proposals: &[u32],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 2)] air_a: &[AirCell],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 3)] air_b: &mut [u32],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 4)] obstruction: &mut [u32],
+    #[spirv(push_constant)] constants: &SimPushConstants,
+    #[spirv(global_invocation_id)] id: UVec3,
+) {
+    let air_width = air_extent(constants.width);
+    let air_height = air_extent(constants.height);
+    if id.x >= air_width || id.y >= air_height {
+        return;
+    }
+    let air_index = id.y * air_width + id.x;
+    let output_word = air_index as usize * 4;
+    if output_word + 3 >= air_b.len() || air_index as usize >= obstruction.len() {
+        return;
+    }
+
+    let origin_x = id.x * AIR_SCALE;
+    let origin_y = id.y * AIR_SCALE;
+    let mut sources = AirSourceAccumulator::default();
+    let mut local_y = 0_u32;
+    while local_y < AIR_SCALE {
+        let y = origin_y + local_y;
+        if y < constants.height {
+            let mut local_x = 0_u32;
+            while local_x < AIR_SCALE {
+                let x = origin_x + local_x;
+                if x < constants.width {
+                    let cell_index = y * constants.width + x;
+                    if (cell_index as usize) < cells.len() {
+                        sources = accumulate_air_source(
+                            sources,
+                            cells[cell_index as usize],
+                            read_packed_cell(proposals, cell_index),
+                        );
+                    }
+                }
+                local_x += 1;
+            }
+        }
+        local_y += 1;
+    }
+
+    let open_boundary = is_open_air_boundary(id.x, id.y, air_width, air_height);
+    let input = read_air_cell(air_a, air_index);
+    let output = update_air_sources(input, sources, open_boundary);
+    write_packed_air_cell(air_b, air_index, output);
+    obstruction[air_index as usize] = if sources.ordinary_walls != 0 {
+        AIR_OBSTRUCTION_BLOCKED
+    } else {
+        0
+    };
 }
 
 /// Commits the complete proposal snapshot to the authoritative cell grid.
@@ -230,6 +373,128 @@ pub fn thermal_commit(
     cells[index].flags_lifetime = proposals[proposal_word + 1];
     cells[index].temperature = f32::from_bits(proposals[proposal_word + 2]);
     cells[index].aux = proposals[proposal_word + 3];
+}
+
+/// Updates pressure from the stable B velocity divergence into packed A.
+#[cfg(target_arch = "spirv")]
+#[spirv(compute(threads(8, 8)))]
+pub fn air_pressure(
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 0)] air_b: &[AirCell],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 1)] air_a: &mut [u32],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 2)] obstruction: &[u32],
+    #[spirv(push_constant)] constants: &SimPushConstants,
+    #[spirv(global_invocation_id)] id: UVec3,
+) {
+    let air_width = air_extent(constants.width);
+    let air_height = air_extent(constants.height);
+    if !air_output_is_owned(id.x, id.y, air_width, air_height, air_a) {
+        return;
+    }
+    let air_index = id.y * air_width + id.x;
+    let mut neighbors = [AirCell::default(); 4];
+    let mut neighbor_mask = 0_u32;
+    let mut blocked_neighbor_mask = 0_u32;
+    read_cardinal_air_stencil(
+        air_b,
+        obstruction,
+        id.x,
+        id.y,
+        air_width,
+        air_height,
+        &mut neighbors,
+        &mut neighbor_mask,
+        &mut blocked_neighbor_mask,
+    );
+    let output = update_air_pressure(
+        read_air_cell(air_b, air_index),
+        neighbors,
+        neighbor_mask,
+        blocked_neighbor_mask,
+        air_cell_is_blocked(obstruction, air_index),
+        is_open_air_boundary(id.x, id.y, air_width, air_height),
+    );
+    write_packed_air_cell(air_a, air_index, output);
+}
+
+/// Updates pressure-gradient velocity and buoyancy from stable A into packed B.
+#[cfg(target_arch = "spirv")]
+#[spirv(compute(threads(8, 8)))]
+pub fn air_velocity(
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 0)] air_a: &[AirCell],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 1)] air_b: &mut [u32],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 2)] obstruction: &[u32],
+    #[spirv(push_constant)] constants: &SimPushConstants,
+    #[spirv(global_invocation_id)] id: UVec3,
+) {
+    let air_width = air_extent(constants.width);
+    let air_height = air_extent(constants.height);
+    if !air_output_is_owned(id.x, id.y, air_width, air_height, air_b) {
+        return;
+    }
+    let air_index = id.y * air_width + id.x;
+    let mut neighbors = [AirCell::default(); 4];
+    let mut neighbor_mask = 0_u32;
+    let mut blocked_neighbor_mask = 0_u32;
+    read_cardinal_air_stencil(
+        air_a,
+        obstruction,
+        id.x,
+        id.y,
+        air_width,
+        air_height,
+        &mut neighbors,
+        &mut neighbor_mask,
+        &mut blocked_neighbor_mask,
+    );
+    let output = update_air_velocity(
+        read_air_cell(air_a, air_index),
+        neighbors,
+        neighbor_mask,
+        blocked_neighbor_mask,
+        air_cell_is_blocked(obstruction, air_index),
+        is_open_air_boundary(id.x, id.y, air_width, air_height),
+    );
+    write_packed_air_cell(air_b, air_index, output);
+}
+
+/// Diffuses and backward-advects stable B into canonical packed A.
+#[cfg(target_arch = "spirv")]
+#[spirv(compute(threads(8, 8)))]
+pub fn air_transport(
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 0)] air_b: &[AirCell],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 1)] air_a: &mut [u32],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 2)] obstruction: &[u32],
+    #[spirv(push_constant)] constants: &SimPushConstants,
+    #[spirv(global_invocation_id)] id: UVec3,
+) {
+    let air_width = air_extent(constants.width);
+    let air_height = air_extent(constants.height);
+    if !air_output_is_owned(id.x, id.y, air_width, air_height, air_a) {
+        return;
+    }
+    let air_index = id.y * air_width + id.x;
+    let mut stencil = [AirCell::default(); 9];
+    let mut valid_mask = 0_u32;
+    let mut blocked_mask = 0_u32;
+    read_transport_air_stencil(
+        air_b,
+        obstruction,
+        id.x,
+        id.y,
+        air_width,
+        air_height,
+        &mut stencil,
+        &mut valid_mask,
+        &mut blocked_mask,
+    );
+    let output = update_air_transport(
+        stencil,
+        valid_mask,
+        blocked_mask,
+        air_cell_is_blocked(obstruction, air_index),
+        is_open_air_boundary(id.x, id.y, air_width, air_height),
+    );
+    write_packed_air_cell(air_a, air_index, output);
 }
 
 /// Counts committed burning, hot, and cold cells for host diagnostics.
@@ -306,17 +571,26 @@ pub fn fullscreen_vertex(
 #[spirv(fragment)]
 pub fn present_cells_fragment(
     #[spirv(storage_buffer, descriptor_set = 0, binding = 0)] cells: &[Cell],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 1)] air: &[AirCell],
     #[spirv(push_constant)] constants: &PresentationPushConstants,
     #[spirv(frag_coord)] fragment_coordinate: Vec4,
     output: &mut Vec4,
 ) {
     let index = presentation_cell_index(constants, [fragment_coordinate.x, fragment_coordinate.y]);
-    let color = if index != PRESENTATION_OUTSIDE_GRID && (index as usize) < cells.len() {
-        material_metadata_or_inert(cells[index as usize].material_id).color_rgba8
+    if index != PRESENTATION_OUTSIDE_GRID && (index as usize) < cells.len() {
+        let x = index % constants.grid_width;
+        let y = index / constants.grid_width;
+        let air_width = air_extent(constants.grid_width);
+        let air_index = (y / AIR_SCALE) * air_width + x / AIR_SCALE;
+        let local_air = read_air_cell(air, air_index);
+        *output = Vec4::from_array(presentation_cell_color(
+            cells[index as usize],
+            local_air,
+            constants.field_mode,
+        ));
     } else {
-        PRESENTATION_BACKGROUND_RGBA8
-    };
-    *output = packed_rgba_to_vec4(color);
+        *output = packed_rgba_to_vec4(PRESENTATION_BACKGROUND_RGBA8);
+    }
 }
 
 /// Expands one app-prepared overlay vertex from storage into clip space.
@@ -448,6 +722,286 @@ pub fn count_materials(
             },
         >(&mut counters[slot], 1)
     };
+}
+
+#[cfg(target_arch = "spirv")]
+fn read_air_cell(air: &[AirCell], index: u32) -> AirCell {
+    if (index as usize) < air.len() {
+        air[index as usize]
+    } else {
+        AirCell::default()
+    }
+}
+
+// Air sources pair a typed stable Cell buffer with the physically identical
+// proposal buffer viewed as u32 words, preserving the frozen alpha-toolchain
+// interface workaround without changing either buffer's ABI.
+#[cfg(target_arch = "spirv")]
+fn read_packed_cell(cells: &[u32], index: u32) -> Cell {
+    let word = index as usize * 4;
+    if word + 3 >= cells.len() {
+        return Cell::default();
+    }
+    Cell {
+        material_id: cells[word],
+        flags_lifetime: cells[word + 1],
+        temperature: f32::from_bits(cells[word + 2]),
+        aux: cells[word + 3],
+    }
+}
+
+// The pinned rust-gpu alpha can drop entry points that expose separate typed
+// input and output runtime arrays of the same aggregate. Destination AirCell
+// buffers therefore remain physically 16-byte records but are written through
+// four packed u32 words, matching the established thermal-commit workaround.
+#[cfg(target_arch = "spirv")]
+fn write_packed_air_cell(air: &mut [u32], index: u32, cell: AirCell) {
+    let word = index as usize * 4;
+    if word + 3 >= air.len() {
+        return;
+    }
+    air[word] = cell.pressure.to_bits();
+    air[word + 1] = cell.velocity_x.to_bits();
+    air[word + 2] = cell.velocity_y.to_bits();
+    air[word + 3] = cell.ambient_temperature.to_bits();
+}
+
+#[cfg(target_arch = "spirv")]
+fn is_open_air_boundary(x: u32, y: u32, width: u32, height: u32) -> bool {
+    width == 0 || height == 0 || x == 0 || y == 0 || x == width - 1 || y == height - 1
+}
+
+#[cfg(target_arch = "spirv")]
+fn air_output_is_owned(x: u32, y: u32, width: u32, height: u32, output: &[u32]) -> bool {
+    if x >= width || y >= height {
+        return false;
+    }
+    let word = (y * width + x) as usize * 4;
+    word + 3 < output.len()
+}
+
+#[cfg(target_arch = "spirv")]
+fn air_cell_is_blocked(obstruction: &[u32], index: u32) -> bool {
+    (index as usize) < obstruction.len()
+        && obstruction[index as usize] & AIR_OBSTRUCTION_BLOCKED != 0
+}
+
+#[cfg(target_arch = "spirv")]
+#[allow(clippy::too_many_arguments)]
+fn read_cardinal_air_stencil(
+    air: &[AirCell],
+    obstruction: &[u32],
+    x: u32,
+    y: u32,
+    width: u32,
+    height: u32,
+    neighbors: &mut [AirCell; 4],
+    neighbor_mask: &mut u32,
+    blocked_neighbor_mask: &mut u32,
+) {
+    if y != 0 {
+        load_cardinal_air_tap(
+            air,
+            obstruction,
+            (y - 1) * width + x,
+            0,
+            AIR_NEIGHBOR_NORTH,
+            neighbors,
+            neighbor_mask,
+            blocked_neighbor_mask,
+        );
+    }
+    if x + 1 < width {
+        load_cardinal_air_tap(
+            air,
+            obstruction,
+            y * width + x + 1,
+            1,
+            AIR_NEIGHBOR_EAST,
+            neighbors,
+            neighbor_mask,
+            blocked_neighbor_mask,
+        );
+    }
+    if y + 1 < height {
+        load_cardinal_air_tap(
+            air,
+            obstruction,
+            (y + 1) * width + x,
+            2,
+            AIR_NEIGHBOR_SOUTH,
+            neighbors,
+            neighbor_mask,
+            blocked_neighbor_mask,
+        );
+    }
+    if x != 0 {
+        load_cardinal_air_tap(
+            air,
+            obstruction,
+            y * width + x - 1,
+            3,
+            AIR_NEIGHBOR_WEST,
+            neighbors,
+            neighbor_mask,
+            blocked_neighbor_mask,
+        );
+    }
+}
+
+#[cfg(target_arch = "spirv")]
+#[allow(clippy::too_many_arguments)]
+fn load_cardinal_air_tap(
+    air: &[AirCell],
+    obstruction: &[u32],
+    index: u32,
+    slot: usize,
+    bit: u32,
+    neighbors: &mut [AirCell; 4],
+    neighbor_mask: &mut u32,
+    blocked_neighbor_mask: &mut u32,
+) {
+    if (index as usize) >= air.len() {
+        return;
+    }
+    neighbors[slot] = air[index as usize];
+    *neighbor_mask |= bit;
+    if air_cell_is_blocked(obstruction, index) {
+        *blocked_neighbor_mask |= bit;
+    }
+}
+
+#[cfg(target_arch = "spirv")]
+#[allow(clippy::too_many_arguments)]
+fn read_transport_air_stencil(
+    air: &[AirCell],
+    obstruction: &[u32],
+    x: u32,
+    y: u32,
+    width: u32,
+    height: u32,
+    stencil: &mut [AirCell; 9],
+    valid_mask: &mut u32,
+    blocked_mask: &mut u32,
+) {
+    if y != 0 {
+        if x != 0 {
+            load_transport_air_tap(
+                air,
+                obstruction,
+                (y - 1) * width + x - 1,
+                0,
+                stencil,
+                valid_mask,
+                blocked_mask,
+            );
+        }
+        load_transport_air_tap(
+            air,
+            obstruction,
+            (y - 1) * width + x,
+            1,
+            stencil,
+            valid_mask,
+            blocked_mask,
+        );
+        if x + 1 < width {
+            load_transport_air_tap(
+                air,
+                obstruction,
+                (y - 1) * width + x + 1,
+                2,
+                stencil,
+                valid_mask,
+                blocked_mask,
+            );
+        }
+    }
+    if x != 0 {
+        load_transport_air_tap(
+            air,
+            obstruction,
+            y * width + x - 1,
+            3,
+            stencil,
+            valid_mask,
+            blocked_mask,
+        );
+    }
+    load_transport_air_tap(
+        air,
+        obstruction,
+        y * width + x,
+        4,
+        stencil,
+        valid_mask,
+        blocked_mask,
+    );
+    if x + 1 < width {
+        load_transport_air_tap(
+            air,
+            obstruction,
+            y * width + x + 1,
+            5,
+            stencil,
+            valid_mask,
+            blocked_mask,
+        );
+    }
+    if y + 1 < height {
+        if x != 0 {
+            load_transport_air_tap(
+                air,
+                obstruction,
+                (y + 1) * width + x - 1,
+                6,
+                stencil,
+                valid_mask,
+                blocked_mask,
+            );
+        }
+        load_transport_air_tap(
+            air,
+            obstruction,
+            (y + 1) * width + x,
+            7,
+            stencil,
+            valid_mask,
+            blocked_mask,
+        );
+        if x + 1 < width {
+            load_transport_air_tap(
+                air,
+                obstruction,
+                (y + 1) * width + x + 1,
+                8,
+                stencil,
+                valid_mask,
+                blocked_mask,
+            );
+        }
+    }
+}
+
+#[cfg(target_arch = "spirv")]
+#[allow(clippy::too_many_arguments)]
+fn load_transport_air_tap(
+    air: &[AirCell],
+    obstruction: &[u32],
+    index: u32,
+    slot: usize,
+    stencil: &mut [AirCell; 9],
+    valid_mask: &mut u32,
+    blocked_mask: &mut u32,
+) {
+    if (index as usize) >= air.len() {
+        return;
+    }
+    stencil[slot] = air[index as usize];
+    *valid_mask |= 1_u32 << slot;
+    if air_cell_is_blocked(obstruction, index) {
+        *blocked_mask |= 1_u32 << slot;
+    }
 }
 
 #[cfg(target_arch = "spirv")]

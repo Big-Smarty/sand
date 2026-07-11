@@ -4,8 +4,7 @@ Add a deterministic coarse atmospheric field with bounded pressure, velocity,
 ambient heat, obstruction, convection, fans, explosions, material advection,
 field inspection, and direct GPU overlays.
 
-Status: in progress (design frozen 2026-07-11 after the Phase 6 exit gate;
-implementation not yet started).
+Status: complete (exit gate passed 2026-07-11).
 
 ## Source basis and scope
 
@@ -133,7 +132,15 @@ transition is required: an arbitrary valid Fire with lifetime 81 also reaches
 proposal is complete but before commit, so the Oil→Fire comparison is exact,
 uses no persisted marker, and cannot replay across a tick-boundary snapshot.
 Blocked blocks retain their ambient temperature but force pressure and both
-velocity components to zero.
+velocity components to zero. Fine Cells in the outer coarse ring still couple
+against current canonical A, which is normally default but may contain a
+bounded V2-restored value until the next full tick. The source pass then
+publishes exact room-state default. This open-ring reset deliberately vents the
+locally conservative coupling exchange rather than claiming closed-world global
+energy conservation. An outer ordinary Wall remains recorded in the mask so it can
+seal the adjacent interior stencil; fans and all other source effects are
+discarded there. Pressure, velocity, and transport likewise overwrite every
+outer-ring destination with exact default.
 
 ## Race-free graph and shader interfaces
 
@@ -259,10 +266,12 @@ velocity components in B; transport writes all four A components from B. No
 scratch value is inherited from an earlier tick merely because a pass does not
 mathematically change that component.
 
-The outermost coarse ring is then set to `AirCell::default()`, creating an open
-zero-pressure, zero-velocity, room-temperature reservoir. This also defines
-safe behavior for tiny grids: if no interior coarse Cell exists, the air field
-remains quiescent while fine matter/thermal rules still run.
+Every source, pressure, velocity, and transport destination on the outermost
+coarse ring is set to `AirCell::default()`, creating an open zero-pressure,
+zero-velocity, room-temperature reservoir throughout the split solve rather
+than only at its final pass. This also defines safe behavior for tiny grids: if
+no interior coarse Cell exists, the air field remains quiescent while fine
+matter/thermal rules still run.
 
 ## Analytic stability requirement
 
@@ -353,10 +362,27 @@ threshold = min(256, floor(32 * abs(axis_velocity) * advection))
 The frozen behavioral coefficients are Sand `0.4`, Water/Oil `0.6`,
 Smoke/Fire `0.9`, Steam `1.0`, Lava `0.3`, and zero for all solids, Empty,
 Spark, and invalid identifiers. The greater-magnitude axis is attempted first;
-an exact counter-random bit breaks ties, and separately derived words decide
-each row/column pair. Velocity sign fixes the attempted direction. The existing
-moved-position mask still permits a complete Cell at most one destination in
-that invocation.
+an exact counter-random bit breaks ties, and both axes are attempted in that
+order through the existing moved-position mask. The shader samples the coarse
+AirCell containing fine-grid block center `(origin_x + 1, origin_y + 1)`. From
+the existing partition-local `random` word it derives these exact domains with
+the already frozen `counter_hash`:
+
+```text
+axis/order = counter_hash(random ^ 0x243f6a88)
+x top      = counter_hash(random ^ 0x85a308d3)
+x bottom   = counter_hash(random ^ 0x13198a2e)
+y left     = counter_hash(random ^ 0x03707344)
+y right    = counter_hash(random ^ 0xa4093822)
+```
+
+`axis/order` bit zero breaks equal-magnitude axis ties, bit one selects the
+first horizontal row, and bit two selects the first vertical column. Positive x
+attempts left→right, negative x right→left, positive y top→bottom, and negative
+y bottom→top; zero performs no pair attempt on that axis. Each pair compares
+the low eight bits of its own domain word against the source-material threshold.
+Both swapped positions are marked moved, so neither payload can move again in
+the second wind axis or the subsequent gravity/circulation rule.
 
 Powder and Liquid may advect only into Empty or Gas. Gas may advect into Empty
 or a denser Gas. Air advection never directly exchanges two Liquids, moves
@@ -419,19 +445,21 @@ vector.
 An explicit snapshot holds the common execution gate, waits idle, and copies
 Cells plus canonical A into separate declared staging buffers. Restore validates
 everything before GPU work, uploads the complete Cells and canonical air, copies
-the air state into both A and B, clears diagnostics, recomputes material
-counters, and publishes seed/tick only after completion. The mask is scratch and
-is rebuilt on the next full tick. File I/O, validation, bounds, staging-map, and
-other pre-submission failures perform no GPU work and leave the current state
-unchanged. Once the multi-buffer copy has been submitted, Vulkan execution or
-device failure cannot promise rollback; such an error marks the simulation
-poisoned, never publishes the candidate seed/tick, and makes subsequent public
-state operations return a typed unusable-state error. The poison flag is shared
-through the typed render source with any existing `Presentation`, so rendering
-also refuses possibly partial state. Mid-convection and mid-explosion
-save/restore must replay deterministically. Screenshots remain material-mode
-images but use the same Cell color helper as presentation, including the fan
-color.
+the air state into both A and B, fills the scratch mask with zero, waits for that
+canonical copy, then publishes recomputed counters and cleared diagnostics in a
+second gated host-visible step. Seed/tick publish only after both steps complete;
+the mask is rebuilt on the next full tick. File I/O, validation, bounds, private
+staging, and explicitly injected pre-submission failures leave all public state
+unchanged and usable. Once the one-shot copy execute is entered, any execute,
+wait, or post-copy diagnostic-publication failure is conservatively treated as
+possibly submitted: rollback is not promised, the simulation is poisoned, and
+candidate seed/tick never publish. Subsequent GPU-state simulation operations
+and `Presentation::render` return typed poisoned-state errors. Immutable
+tick/extent metadata, CPU-only presentation setters, and cleanup `wait_idle`
+remain callable. The poison flag is shared through the typed render source with
+any existing `Presentation`. Mid-convection and mid-explosion save/restore must
+replay deterministically. Screenshots remain material-mode images but use the
+same Cell color helper as presentation, including the fan color.
 
 ## Presentation, tools, and inspection
 
@@ -529,9 +557,10 @@ Required evidence before Phase 7 can close:
   mid-convection and mid-explosion worlds. Corrupt and injected pre-submission
   failures leave all GPU state, counters, seed, and tick unchanged. An injected
   post-submission execution failure poisons the simulation and never publishes
-  the candidate seed/tick; subsequent simulation, inspection, snapshot, and
-  presentation calls all reject the shared poisoned state, and no rollback of
-  partially executed device work is claimed.
+  the candidate seed/tick; subsequent GPU-state simulation operations and
+  `Presentation::render` reject the shared poisoned state, and no rollback of
+  partially executed device work is claimed. Immutable metadata, CPU-only
+  presentation setters, and cleanup waits remain callable.
 - Exact offscreen pressure/velocity/ambient pixels, Wall/fan overrides,
   camera/coarse mapping, egui ordering, and live high-DPI resize/close pass under
   Vulkan validation and synchronization validation.
@@ -541,8 +570,59 @@ Required evidence before Phase 7 can close:
   synchronization, persistence, research, root-state, and later-phase documents
   are reconciled before the phase-closeout commit.
 
+## Verified implementation evidence
+
+- Shared production rules pass 35 tests covering AirCell/extents/bounds ABI,
+  fan Q3.5 encoding, sources and obstruction, split-solver vectors, strict Jury
+  inequalities, 100,000-tick quiescent/worst modes, ambient energy exchange,
+  pressure-shifted phases, field colors, and exact wind domains/liquid guards.
+  The structurally independent `sand-reference` implementation passes 36 tests,
+  including its own A/B/mask solver, clipped coupling, sealed-wall leakage,
+  100,000-tick stability, complete Phase 7 replay, and inherited Phase 3–6 gates.
+- The engine passes all 35 tests with Vulkan validation and synchronization
+  validation on AMD RADV in 8.58 seconds. GPU/reference comparisons cover exact
+  pressure pulses, walls/channels, fan-biased Steam, hot/cold buoyancy, Fire
+  plumes, one-shot Oil ignition, pressure thresholds, odd/partial/tiny worlds,
+  mid-convection and post-ignition replay, restore failure boundaries, and the
+  Water/Oil transposition regression. A real hidden Wayland presentation created
+  before injected post-submit failure rejects `render` with the typed poisoned
+  error while camera/field setters and cleanup waits remain usable. Pressure-pulse
+  and checkerboard/worst-mode stress run through 2,048 GPU ticks while remaining
+  finite and bounded.
+- All 17 bounded persistence tests pass V2 known bytes/CRC, exact AirCell bits,
+  V1 migration, configured bounds, atomic replacement, and every malformed air
+  relation/component. Screenshot tests preserve deterministic material colors
+  and the fan override. The app passes 14 pure interaction/overlay tests,
+  including exact fan `aux` painting.
+- Validation-enabled offscreen presentation passes exact pressure, velocity,
+  ambient-temperature, ordinary-Wall, tagged-fan, unknown-mode fallback,
+  fine-to-coarse mapping, outside-background, camera, and egui ordering pixels.
+- The generated Vulkan 1.2 module contains exactly 17 manifest and SPIR-V entry
+  points and passes `spirv-val`. `SHADERS.lock` matches shader source SHA-256
+  `b9b41e9fc34446fd8a5535259d6cfdb998499ed70bc840e03df3e93d08da5129`,
+  shared source SHA-256
+  `0576da66da1ffe49700caa691634689360a0074a2f03723890f937b45e9d1e91`,
+  and output SHA-256
+  `715ad1f02c5304237198313fc724ac1ea49638303b9e2eddd2e84df5c852193c`.
+- `just check` passes formatting, warning-denied workspace clippy, all workspace
+  tests, and documentation tests with 35 shared, 36 reference, 35 engine, and 14
+  app tests.
+- A validation-enabled Wayland/niri session on AMD Radeon 760M RADV rendered all
+  four display modes, painted a tagged fan with target `(1, 0)`, and inspected
+  the same fine/coarse location as Cell `(181, 84)` and AirCell `(45, 21)`.
+  The inspector decoded `aux = 0x464e0020`, the exact fan target `(1, 0)`, and
+  live pressure, velocity, and ambient-temperature values. The compositor then
+  resized the window from `936x1134` to `700x800`; the scrollable panel retained
+  access to the complete synchronized inspector. Compositor close exited the
+  application with status zero and no Vulkan validation, synchronization, or
+  shutdown error.
+
 Exit gate: bounded pressure propagation, exact obstruction, fan/material
 advection, pressure-sensitive Water/Steam behavior, conservative ambient heat,
 open-boundary convection, V1→V2 persistence, field overlays, analytic stability,
 long-run CPU stability, and validation-enabled GPU stability all pass with the
 recorded evidence above.
+
+Exit gate result: passed 2026-07-11. All analytic, host, shader, persistence,
+validation-enabled GPU, offscreen presentation, live UI, resize, inspection,
+and clean-close requirements above are green.

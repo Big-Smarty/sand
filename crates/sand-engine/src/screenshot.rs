@@ -3,7 +3,8 @@
 //! This module has no GPU access of its own. Callers explicitly obtain a
 //! validated [`Snapshot`] through the simulation's synchronized diagnostic
 //! transfer, then pass it here. Each cell becomes one RGBA8 pixel using the
-//! shared material palette, preserving the grid's row-major orientation.
+//! shared material-mode presentation helper, preserving row-major orientation
+//! and the tagged-Fan override.
 
 use std::{
     fs::{self, OpenOptions},
@@ -12,7 +13,7 @@ use std::{
 };
 
 use png::{BitDepth, ColorType, Compression, Encoder, EncodingError, Filter};
-use sand_shared::material_metadata_or_inert;
+use sand_shared::{AirCell, FIELD_MODE_MATERIAL, presentation_cell_color};
 use thiserror::Error;
 
 use crate::persistence::Snapshot;
@@ -47,10 +48,11 @@ pub enum ScreenshotError {
 
 /// Encodes one grid cell per pixel as a deterministic RGBA8 PNG.
 ///
-/// Stable materials use the same packed palette as direct GPU presentation.
-/// Stable IDs reserved for later phases use the shared diagnostic-magenta
-/// fallback. The pinned encoder uses balanced DEFLATE and a fixed no-filter
-/// row transform; it emits no timestamps or other nondeterministic metadata.
+/// Every pixel uses the material-mode presentation helper, so tagged Fan Walls
+/// use `FAN_COLOR_RGBA8` and ordinary stable materials share the direct GPU
+/// palette. Stable IDs reserved for later phases use diagnostic magenta. The
+/// pinned encoder uses balanced DEFLATE and a fixed no-filter row transform; it
+/// emits no timestamps or other nondeterministic metadata.
 pub fn encode_png(snapshot: &Snapshot) -> Result<Vec<u8>, ScreenshotError> {
     let pixel_count = usize::try_from(u64::from(snapshot.width()) * u64::from(snapshot.height()))
         .map_err(|_| dimension_overflow(snapshot))?;
@@ -63,10 +65,9 @@ pub fn encode_png(snapshot: &Snapshot) -> Result<Vec<u8>, ScreenshotError> {
 
     let mut rgba = Vec::with_capacity(rgba_len);
     for cell in snapshot.cells() {
-        rgba.extend_from_slice(
-            &material_metadata_or_inert(cell.material_id)
-                .color_rgba8
-                .to_le_bytes(),
+        rgba.extend(
+            presentation_cell_color(*cell, AirCell::default(), FIELD_MODE_MATERIAL)
+                .map(|component| (component * 255.0).round() as u8),
         );
     }
 
@@ -145,7 +146,7 @@ fn dimension_overflow(snapshot: &Snapshot) -> ScreenshotError {
 mod tests {
     use super::*;
     use crate::persistence::Snapshot;
-    use sand_shared::{Cell, MaterialId};
+    use sand_shared::{Cell, FAN_COLOR_RGBA8, MaterialId, encode_fan_aux};
     use std::{
         fs,
         io::Cursor,
@@ -251,6 +252,17 @@ mod tests {
                 0xeb, 0x41, 0x0c, 0xff, // Lava.
             ]
         );
+    }
+
+    #[test]
+    fn fan_wall_uses_the_same_material_mode_override_as_presentation() {
+        let mut fan = Cell::with_material(MaterialId::Wall);
+        fan.aux = encode_fan_aux(1.0, -0.5);
+        let snapshot =
+            Snapshot::new(2, 1, 0, 0, vec![fan, Cell::with_material(MaterialId::Wall)]).unwrap();
+        let (_, _, rgba) = decoded_rgba(&encode_png(&snapshot).unwrap());
+        assert_eq!(&rgba[..4], &FAN_COLOR_RGBA8.to_le_bytes());
+        assert_eq!(&rgba[4..], &[0x4c, 0x52, 0x5c, 0xff]);
     }
 
     #[test]

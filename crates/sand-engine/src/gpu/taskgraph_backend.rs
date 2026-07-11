@@ -1,7 +1,9 @@
 //! Containment boundary for Vulkano TaskGraph's experimental unsafe contracts.
 //!
-//! The executable probe is added in Phase 1 after the exact pinned APIs have
-//! been compiled from source. No unsafe call may escape this module.
+//! The executable probe was added in Phase 1 after the exact pinned APIs were
+//! compiled from source. Production simulation and presentation keep their own
+//! local audited TaskGraph boundaries; no unsafe call escapes the GPU adapter
+//! modules as an unaudited public API.
 
 /// Exact Vulkano source revision whose invariants this module implements.
 #[allow(dead_code)]

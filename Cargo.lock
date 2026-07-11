@@ -1871,6 +1871,7 @@ dependencies = [
  "tracing",
  "vulkano",
  "vulkano-taskgraph",
+ "winit",
 ]
 
 [[package]]

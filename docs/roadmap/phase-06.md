@@ -62,6 +62,8 @@ Water or Ice cardinally adjacent to Lava flashes to Steam at no less than 100. L
 
 Phase changes preserve finite temperature, generic flag bits, and `aux`; lifecycle-owned bits are initialized or cleared as specified. After reaction resolution, occupied active non-source materials relax toward room baseline by the binary-exact factor `1023/1024`. Empty, inert Spark/corrupt cells, Fire, burning Wood, and Lava do not receive this fixed bath. Phase 7 replaces the fixed bath with ambient-air coupling.
 
+The current Phase 7 tick now uses that replacement: a dedicated coarse coupling pass exchanges bounded heat with canonical AirCell A before pressure-sensitive evaluation. The fixed bath remains in the Phase 6 scalar API and historical exit fixtures only.
+
 ## GPU graph and diagnostics
 
 The full linear graph is:
@@ -73,6 +75,8 @@ apply edits
   → thermal evaluate → thermal commit
   → material statistics → thermal diagnostics
 ```
+
+This thirteen-node ordering is the historical Phase 6 exit graph. Phase 7 extends the advancing path to eighteen nodes by inserting Cell/ambient coupling, air sources, and split pressure/velocity/transport around evaluation and commit; the exact current order is recorded in [Phase 7](phase-07.md).
 
 Heat uses 8×8 workgroups. Horizontal groups are `ceil(width/16) × ceil(height/8)` and vertical groups are `ceil(width/8) × ceil(height/16)`. Evaluate, commit, statistics, and diagnostics use one 64-thread invocation per cell. Dispatch-limit validation covers every shape.
 

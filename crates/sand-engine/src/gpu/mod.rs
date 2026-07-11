@@ -10,7 +10,7 @@ pub use presentation::{
     FrameOutcome, OverlayDraw, OverlayError, OverlayFilter, OverlayFrame, OverlayInputVertex,
     OverlayTexture, OverlayTextureId, Presentation, PresentationCamera, PresentationError,
 };
-pub use simulation::{GpuSimulation, SimulationError};
+pub use simulation::{GpuSimulation, InspectedState, SimulationError};
 
 use std::sync::Arc;
 use vulkano::{
@@ -46,4 +46,94 @@ pub fn vulkan_available() -> bool {
         return false;
     };
     Instance::new(&library, &InstanceCreateInfo::default()).is_ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeSet;
+
+    use super::PROBE_SPIRV;
+
+    const ENTRY_POINTS: [&str; 17] = [
+        "air_cell_couple",
+        "air_pressure",
+        "air_sources",
+        "air_transport",
+        "air_velocity",
+        "apply_edits",
+        "count_materials",
+        "fullscreen_vertex",
+        "matter_partition",
+        "overlay_fragment",
+        "overlay_vertex",
+        "present_cells_fragment",
+        "probe_increment",
+        "thermal_commit",
+        "thermal_diagnostics",
+        "thermal_evaluate",
+        "thermal_pair",
+    ];
+
+    #[test]
+    fn generated_manifest_lock_and_spirv_entry_points_are_exact() {
+        let manifest = include_str!("../../../../assets/shaders/generated/manifest.json");
+        assert_eq!(
+            manifest.matches("\"entry_point\":").count(),
+            ENTRY_POINTS.len()
+        );
+        assert_eq!(
+            manifest.matches("\"wgsl_entry_point\":").count(),
+            ENTRY_POINTS.len()
+        );
+        for entry in ENTRY_POINTS {
+            assert!(
+                manifest.contains(&format!("\"entry_point\": \"{entry}\"")),
+                "generated manifest is missing {entry}",
+            );
+        }
+
+        let lock = include_str!("../../../../assets/shaders/generated/SHADERS.lock");
+        assert!(lock.contains(
+            "source.crates/sand-shaders/src/lib.rs.sha256 = \
+             \"b9b41e9fc34446fd8a5535259d6cfdb998499ed70bc840e03df3e93d08da5129\""
+        ));
+        assert!(lock.contains(
+            "source.crates/sand-shared/src/lib.rs.sha256 = \
+             \"0576da66da1ffe49700caa691634689360a0074a2f03723890f937b45e9d1e91\""
+        ));
+        assert!(lock.contains(
+            "sand_shaders.spv.sha256 = \
+             \"715ad1f02c5304237198313fc724ac1ea49638303b9e2eddd2e84df5c852193c\""
+        ));
+
+        let reflected = spirv_entry_points(PROBE_SPIRV);
+        let expected = ENTRY_POINTS.into_iter().map(str::to_owned).collect();
+        assert_eq!(reflected, expected);
+    }
+
+    fn spirv_entry_points(bytes: &[u8]) -> BTreeSet<String> {
+        assert_eq!(bytes.len() % 4, 0, "SPIR-V must be word aligned");
+        let words = bytes
+            .chunks_exact(4)
+            .map(|bytes| u32::from_le_bytes(bytes.try_into().unwrap()))
+            .collect::<Vec<_>>();
+        assert_eq!(words.first().copied(), Some(0x0723_0203));
+        let mut entries = BTreeSet::new();
+        let mut offset = 5;
+        while offset < words.len() {
+            let word_count = (words[offset] >> 16) as usize;
+            let opcode = words[offset] & 0xffff;
+            assert!(word_count > 0 && offset + word_count <= words.len());
+            if opcode == 15 {
+                let bytes = words[offset + 3..offset + word_count]
+                    .iter()
+                    .flat_map(|word| word.to_le_bytes())
+                    .take_while(|&byte| byte != 0)
+                    .collect();
+                entries.insert(String::from_utf8(bytes).unwrap());
+            }
+            offset += word_count;
+        }
+        entries
+    }
 }
