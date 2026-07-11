@@ -50,11 +50,22 @@ Last reviewed: 2026-07-11
 - [x] Begin Phase 6 only after the Phase 5 exit gate is recorded and `ROADMAP.md` is checked.
 - [x] Freeze Cell ownership, thermal constants, synchronous reaction semantics, graph topology, and acceptance fixtures before allocation.
 - [x] Replace direct vertical Liquid/Liquid transposition with a frozen, conservative 2×2 circulation/fingering rule; explicitly test Water/Oil pools and sealed shafts.
-- [ ] Add Phase 6 metadata/defaults for Ice, Steam, Fire, Wood, and Lava with density-aware gas motion.
-- [ ] Implement four race-free heat colors plus proposal/commit phase and combustion tasks.
-- [ ] Add compact thermal diagnostics, edit-only reset, and exact persistence/inspector behavior.
-- [ ] Add independent CPU thermal oracle and per-tick validation-enabled GPU differentials.
-- [ ] Pass transition, conduction, combustion, bounded-error, replay, persistence, UI, and live-window gates.
+- [x] Add Phase 6 metadata/defaults for Ice, Steam, Fire, Wood, and Lava with density-aware gas motion.
+- [x] Implement four race-free heat colors plus proposal/commit phase and combustion tasks.
+- [x] Add compact thermal diagnostics, edit-only reset, and exact persistence/inspector behavior.
+- [x] Add independent CPU thermal oracle and per-tick validation-enabled GPU differentials.
+- [x] Pass transition, conduction, combustion, bounded-error, replay, persistence, UI, and live-window gates.
+
+## Phase 7 — Pressure, velocity, and ambient heat
+
+- [ ] Begin Phase 7 implementation only after the Phase 6 exit gate is recorded and `ROADMAP.md` is checked.
+- [x] Freeze AirCell ownership, solver stability, coupling, persistence V2, visualization, and acceptance fixtures before allocation.
+- [ ] Allocate canonical/scratch coarse-air fields and obstruction state through the sole TaskGraph `Resources` owner.
+- [ ] Implement stable pressure, velocity, transport, source, obstruction, fan, and cell/air coupling passes with complete access declarations.
+- [ ] Couple bounded air motion back into mobile matter without reintroducing direct Liquid/Liquid transposition.
+- [ ] Add pressure-sensitive Water/Steam hysteresis, V1-to-V2 persistence migration, field inspection, and overlays.
+- [ ] Add an independent coarse-air oracle and long-run analytic, differential, replay, wall, fan, buoyancy, and conservation gates.
+- [ ] Pass shader, workspace, validation-enabled GPU, persistence, overlay, resize, and live-window gates.
 
 ## Maintenance
 

@@ -4,7 +4,7 @@ GPU-first 2D falling-sand sandbox inspired by Powder Toy. The authoritative cell
 
 ## Current status
 
-Pre-alpha with roadmap Phases 1–5 complete: the project has an authoritative GPU solid/powder/liquid/gas simulation, direct camera presentation, an in-tree TaskGraph egui overlay, interactive tools, exact debug counters, bounded saves, and deterministic screenshots. Thermal phases begin in Phase 6. See [STATUS.md](STATUS.md), [TODO.md](TODO.md), [ROADMAP.md](ROADMAP.md), [RESEARCH.md](RESEARCH.md), and [VULKANO_TASKGRAPH_GAMEPLAN.md](VULKANO_TASKGRAPH_GAMEPLAN.md).
+Pre-alpha with roadmap Phases 1–6 complete: the project has an authoritative GPU solid/powder/liquid/gas simulation, conservative Water/Oil circulation, colored heat transport, Ice/Steam/Lava phases, Wood/Oil/Smoke combustion, direct camera presentation, an in-tree TaskGraph egui overlay, interactive tools, exact diagnostics, bounded saves, and deterministic screenshots. Coarse pressure, velocity, and ambient heat begin in Phase 7. See [STATUS.md](STATUS.md), [TODO.md](TODO.md), [ROADMAP.md](ROADMAP.md), [RESEARCH.md](RESEARCH.md), and [VULKANO_TASKGRAPH_GAMEPLAN.md](VULKANO_TASKGRAPH_GAMEPLAN.md).
 
 ## Build prerequisites
 

@@ -4,9 +4,9 @@ Last updated: 2026-07-11
 
 ## Overall
 
-- Completed roadmap phases: 5 of 10 (50%).
-- Next phase: Phase 6 — thermal phases and combustion.
-- Release state: pre-alpha interactive sandbox.
+- Completed roadmap phases: 6 of 10 (60%).
+- Next phase: Phase 7 — pressure, velocity, and ambient heat.
+- Release state: pre-alpha thermal sandbox.
 - Working tree expectation: clean after each verified commit.
 
 ## Available now
@@ -35,15 +35,18 @@ Last updated: 2026-07-11
 - Bounded V1 full-cell saves with CRC32 and strict corruption rejection, atomic replacement, synchronized GPU snapshot/restore, and deterministic collision-safe PNG screenshots.
 - Context-owned execution gating that makes safe simulation, presentation, counter, diagnostic, and drop APIs mutually exclusive across TaskGraph executions.
 - Conservative Water/Oil density displacement routes an open interface through a four-position circulation, limits packed inversions to one diagonal exchange per block, and blocks impossible sealed-shaft passage instead of vertically teleporting Oil into Water's source.
+- Active Steam, Fire, Wood, Ice, and Lava metadata/defaults, density-aware gas motion, hysteretic Water/Ice/Steam and Stone/Lava phases, synchronous contact reactions, and bounded combustion lifecycles.
+- Four disjoint in-place heat colors followed by stable-snapshot thermal evaluation/commit, with complete TaskGraph access declarations and a compact edit-safe diagnostic buffer.
+- Independent scalar thermal/circulation oracle coverage, exact full-Cell persistence/inspection/screenshot behavior for all 14 stable IDs, and deterministic mid-burn replay.
+- Wayland shutdown orders egui's borrowed clipboard state before event-loop teardown, then waits/drops presentation and releases the window; live compositor close now exits 0 without a coredump.
 
 ## Not started
 
-- Air, activity scheduling, performance tuning, and release packaging.
+- Activity scheduling, advanced materials, performance tuning, and release packaging.
 
 ## In progress
 
-- Phase 6 thermal transport, phase changes, combustion, and lifecycle diagnostics. Cell ownership, constants, race-free pair colors, synchronous proposal/commit reactions, and acceptance fixtures were frozen before implementation.
-- The Phase 6 implementation and its amended liquid-circulation regression suite are passing locally; phase-closeout evidence and state-document reconciliation remain in progress.
+- Phase 7 AirCell ownership, split-solver stability, coupling, persistence V2, field visualization, and acceptance criteria are frozen. Coarse-air allocation and production implementation are next; no Phase 7 production state has been added yet.
 
 ## Latest verification
 
@@ -51,11 +54,14 @@ Last updated: 2026-07-11
 - `cargo test --workspace`: passed.
 - `spirv-val --target-env vulkan1.2 assets/shaders/generated/sand_shaders.spv`: passed.
 - `SAND_GPU_TESTS=1 cargo test -p sand-engine --lib`: passed on AMD RADV with Vulkan validation and synchronization validation.
+- Phase 6 host gates pass 23 shared-rule tests, 26 independent-reference tests, 25 engine tests, and 13 app tests; exact transition, conduction, combustion, diagnostics, persistence, replay, and Water/Oil circulation vectors are included.
+- Phase 6's full 25-test validation-enabled engine suite passes on AMD RADV, including per-tick GPU/reference thermal and liquid scenarios, exact diagnostics/edit-only behavior, persistence/inspection, and presentation pixels.
+- The committed 12-entry-point shader module passes `spirv-val`; both source hashes and output hash exactly match `SHADERS.lock`.
 - The expanded validation-enabled GPU suite continues to pass all Phase 3 full-cell differential scenarios and staged readback.
 - Validation-enabled Phase 4 GPU differential, complete-payload, all-counter-slot/reset, and offscreen exact-pixel tests passed on AMD RADV.
 - Validation-enabled Phase 5 offscreen pixels proved camera background/orientation, overlay ordering, atlas sampling, premultiplied blending, and physical scissor clipping.
 - Phase 5 pure tests passed for 1.0/1.5/2.0 DPI scissors, camera round trips, input ownership, clipped brush edits, pause/step, transactional texture deltas, save corruption, atomic replacement, and deterministic screenshot pixels.
-- `RUST_LOG=info cargo run -p sand-app` rendered the live egui sandbox on Wayland/niri with validation enabled; compositor resize from 936×1134 to 700×1134 and graceful close exited 0 without validation output.
+- `RUST_LOG=info cargo run -p sand-app` rendered every Phase 6 palette entry and the thermal demo on Wayland/niri with validation enabled; pause/inspection decoded complete Cell state, compositor resize from 936×1134 to 700×1134 succeeded, and two independently observed compositor closes exited 0 without validation output or coredumps.
 
 ## Known risks
 

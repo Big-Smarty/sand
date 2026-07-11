@@ -7,7 +7,7 @@ Each phase has a detailed checklist and an objective exit gate. Phase status is 
 - [x] 3. [Authoritative state and core matter CA](docs/roadmap/phase-03.md)
 - [x] 4. [Generic materials and presentation](docs/roadmap/phase-04.md)
 - [x] 5. [Interactive sandbox and persistence](docs/roadmap/phase-05.md)
-- [ ] 6. [Thermal phases and combustion](docs/roadmap/phase-06.md)
+- [x] 6. [Thermal phases and combustion](docs/roadmap/phase-06.md)
 - [ ] 7. [Pressure, velocity, and ambient heat](docs/roadmap/phase-07.md)
 - [ ] 8. [Activity scheduling and optimization](docs/roadmap/phase-08.md)
 - [ ] 9. [Bounded advanced layer](docs/roadmap/phase-09.md)

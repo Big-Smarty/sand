@@ -2,7 +2,7 @@
 
 Add deterministic colored heat transport, hysteretic phase changes, Ice, Steam, Fire, Wood, Lava, synchronous contact reactions, bounded lifecycle state, and compact thermal diagnostics.
 
-Status: in progress (design frozen 2026-07-11).
+Status: complete (exit gate passed 2026-07-11).
 
 ## Temperature and Cell ownership
 
@@ -90,3 +90,14 @@ Every grid/proposal conflict has a declared storage access and explicit happens-
 - Generated SPIR-V, source/output hashes, `spirv-val`, `just check`, validation/synchronization GPU tests, and a live UI palette/inspector/resize/close session must pass.
 
 Exit gate: transition, conduction, combustion, and bounded thermal-error tests pass.
+
+## Exit evidence
+
+- The shared production rules pass 23 tests covering exact metadata/defaults, density-ordered gases, every inclusive phase and ignition threshold, all four heat colors, energy bounds, lifecycle ownership, contact reactions, repair/clamp diagnostics, and exhaustive complete-payload movement properties. The independent reference passes 26 tests with duplicated literal tables and structurally separate scalar motion, heat, reaction, circulation, replay, and conservation code.
+- Direct vertical Liquid/Liquid transposition was removed after live Water-into-Oil review. Exact mirrored four-position surface circulation moves displaced Oil laterally before adjacent reservoir Oil rises; packed interfaces permit at most one diagonal density exchange, while stable layers and sealed/partial shafts remain unchanged. Shared property tests, independent 256-tick fingering/layering scenarios, and exact odd-grid GPU fixtures preserve full Cell payloads and prevent the same-column Oil piston artifact.
+- The complete validation-enabled `sand-engine` suite passes all 25 tests on AMD Radeon 760M/RADV with synchronization validation. Its per-tick GPU/reference scenarios cover thermal bars, phase cycles, combustion chambers, Lava/Water contact, odd/tiny worlds, exact circulation and blocked shafts, 256-tick Water/Oil layering, diagnostics, edit-only behavior, mid-burn persistence/replay, inspection, and presentation pixels.
+- `just check` passes formatting, warning-denied workspace clippy, all host tests, and documentation tests. The observed package counts are 23 shared-rule tests, 26 independent-reference tests, 25 engine tests, and 13 app tests. `spirv-val --target-env vulkan1.2` passes the committed 12-entry-point module.
+- The committed shader manifest exactly matches source hashes `f3a252c601db3eeaea25bb93a000daa06297ca0c9ea0268704dae36659d9a63d` and `ab79b1f6e91f1782d4f885c0609106b530d77e9ce34fbdfbdb4283483f7d2946`, and SPIR-V hash `fca14ab537cfe3806c11a42e668bfcceb66bd65f85e27dd905368c3cc641c870`.
+- A live Wayland/niri session displayed all five new palette materials, continuously rendered the thermal demo, paused, selected inspection, displayed decoded coordinates/material/flags/lifetime/thermal bits/temperature/aux, and recreated the swapchain from 936×1134 to 700×1134 without validation output. The first close audit exposed an upstream Wayland clipboard lifetime violation; after dropping `egui_winit::State` during `LoopExiting`, two independent compositor-close runs exited 0 with no validation message or coredump.
+
+Exit gate result: passed on 2026-07-11.
